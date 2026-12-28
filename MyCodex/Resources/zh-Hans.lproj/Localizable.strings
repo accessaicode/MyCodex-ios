@@ -1,0 +1,6 @@
+/* Cloud push body (loc-key) when a task on the computer finished. */
+"MYCODEX_TASK_COMPLETED" = "任务已完成，打开会话查看电脑上的最新状态";
+/* Cloud push body when the computer waits for an approval, plan confirmation or answer. */
+"MYCODEX_APPROVAL_REQUIRED" = "有请求等待审批，打开会话查看电脑上的最新状态";
+/* Cloud push body when a computer invites this phone to pair. */
+"MYCODEX_PAIR_INVITATION" = "有电脑邀请与本机配对，打开“我的电脑”确认";

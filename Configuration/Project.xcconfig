@@ -1,0 +1,8 @@
+// Local signing is optional for Simulator builds. Never infer a personal team.
+// Cloud.local.xcconfig may point a Debug build at a development Cloud (git-ignored).
+MYCODEX_CLOUD_ENVIRONMENT = production
+// `$()` keeps xcconfig from reading the URL's double slash as a comment.
+MYCODEX_CLOUD_ORIGIN = https:/$()/api.mycodex.zdyi.net
+#include? "Signing.local.xcconfig"
+#include? "Cloud.local.xcconfig"
+DEVELOPMENT_TEAM[sdk=iphoneos*] = $(MYCODEX_COMPANY_TEAM)

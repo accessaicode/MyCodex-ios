@@ -1,0 +1,58 @@
+MyCodex iOS — 第三方许可与致谢
+
+应用使用 Apple 操作系统提供的 UIKit、Foundation、CryptoKit、Security、AVFAudio 等系统框架，没有捆绑第三方运行时库。Apple 系统框架适用其自身许可。
+
+MyCodex iOS 的功能与通信协议实现参考了 MyCodex、MyCodex-android 和 MyCodex-relay。MyCodex-auth-host 仅用于了解主机认证流程。下方保留各项目的 MIT 许可与署名。
+
+secure-remote-v2 协议测试数据与 MyCodex-android 共用，仅用于单元测试。来源和许可见 MyCodexTests/ProtocolFixtures/README.md。
+
+四种提示音 approval.wav、end_of_session.wav、subagent_completed.wav、msg_sent.wav 与 MyCodex-android 的原始文件一致，适用下列 MIT 许可及原作者署名。
+https://github.com/accessaicode/MyCodex-android/tree/e23f54f2de2aa71a9d0810fb443c65247b759d57/app/src/main/res/raw
+
+MyCodex / MyCodex-android / MyCodex-relay
+
+MIT License
+
+Copyright (c) 2026 jintonglu6688
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+MyCodex-auth-host（仅作主机认证架构参考）
+
+MIT License
+
+Copyright (c) 2025 Jason Young
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
