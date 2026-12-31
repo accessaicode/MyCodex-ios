@@ -7,10 +7,30 @@ enum RemoteErrorText {
     static let uncertainSendCodes: Set<String> = ["request_timeout", "operation_outcome_unknown"]
     static let uncertainSendText = "发送结果待确认，请查看此设备的最新历史后再决定是否发送。"
 
+    // Use the host's reason code only. A provider's original error can include credentials.
+    static func turnText(_ kind: String) -> String? {
+        switch kind {
+        case "quota": "模型额度已用完，请等待额度恢复或切换账号。"
+        case "rate_limit": "请求过于频繁，请稍后重试。"
+        case "context": "会话上下文已达上限，请压缩上下文或新建会话。"
+        case "auth": "模型服务认证失败，请检查登录状态或 API Key。"
+        case "model": "当前模型不可用，请检查模型名称或切换模型。"
+        case "network": "无法连接模型服务，请检查网络后重试。"
+        case "busy": "模型服务暂时繁忙，请稍后重试。"
+        case "permission": "没有使用该模型的权限，请检查账号权限。"
+        case "retrying": "请求暂未成功，正在自动重试。"
+        case "failed": "本轮请求失败，请在电脑端查看详情。"
+        case "interrupted": "当前响应已中断。"
+        case "compacted": "会话上下文已压缩。"
+        default: nil
+        }
+    }
+
     /// Android `remoteErrorText`: Chinese text for a host or connection error code. Codes this
     /// version does not know are shown as sent so they can still be reported.
     static func text(_ code: String?) -> String {
         let value = code?.trimmingCharacters(in: .whitespaces) ?? ""
+        if value.hasPrefix("turn_"), let text = turnText(String(value.dropFirst(5))) { return text }
         switch value {
         case "", "unknown", "error": return "未知错误。"
         case "operation_outcome_unknown": return "电脑可能已经执行。请先刷新会话或待审批列表，确认结果。"

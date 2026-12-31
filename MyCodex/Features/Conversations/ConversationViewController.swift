@@ -72,6 +72,8 @@ final class ConversationViewController: UIViewController, UITextViewDelegate, Re
     private var threadOperationInProgress = false
     private var lastConnected: Bool?
     private var lastStatusAnnouncement: String?
+    private var lastAnnouncedNotice: ConversationState.TurnNotice?
+    var announceStatus: @MainActor (String) -> Void = { UIAccessibility.post(notification: .announcement, argument: $0) }
     private var storeObserver: (store: InteractionStore, id: UUID)?
     private var pendingRequest: PendingInteraction?
     private weak var insertSheet: UINavigationController?
@@ -84,6 +86,8 @@ final class ConversationViewController: UIViewController, UITextViewDelegate, Re
     /// The environment to follow. Optional: the chat otherwise uses the one that posts
     /// `.environmentChanged`, or its shell's.
     weak var environment: AppEnvironment?
+    private var suspended = false
+    private var canRender: Bool { !suspended && (environment ?? shell?.environment)?.isForeground != false }
     var showSettings: (@MainActor () -> Void)?
     /// No longer used by the chat: "＋" presents the insert sheet itself (Android `CodingAttachmentSheet`).
     var showAttachments: (@MainActor () -> Void)?
@@ -131,7 +135,8 @@ final class ConversationViewController: UIViewController, UITextViewDelegate, Re
                 }
                 return cell
             }
-            guard let self, let message = self.state.displayedMessages.first(where: { $0.id == id }),
+            // A backgrounded list can still request a cell from its last applied snapshot.
+            guard let self, let message = self.renderedMessages[id],
                   let cell = collection.dequeueReusableCell(withReuseIdentifier: "message", for: index) as? MessageCell else { return nil }
             cell.configure(message, collapsible: MessagePreview.isCollapsible(message.content, role: message.role), expanded: self.state.expansion.isExpanded(id),
                            toggle: { [weak self] in self?.toggleExpansion(id) })
@@ -348,7 +353,7 @@ final class ConversationViewController: UIViewController, UITextViewDelegate, Re
     }
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
-        Task { await state.start() }
+        resumeConversation()
         restoreMessageFocus()
     }
     override func viewWillDisappear(_ animated: Bool) { captureAnchor(); state.stopObserving(); super.viewWillDisappear(animated) }
@@ -379,7 +384,7 @@ final class ConversationViewController: UIViewController, UITextViewDelegate, Re
     /// reconnect to the same target.
     private func follow(_ environment: AppEnvironment) {
         if self.environment == nil { self.environment = environment }
-        guard environment === self.environment else { return }
+        guard environment === self.environment, environment.isForeground else { return }
         if context == nil, state.isCurrent() { context = try? environment.makeContext() }
         if let next = reconnectedContext(in: environment) { adopt(next, environment: environment) }
         // Without explicit wiring, follow the environment's store while this chat's context is current.
@@ -399,7 +404,7 @@ final class ConversationViewController: UIViewController, UITextViewDelegate, Re
                      isCurrent: { [weak environment] in environment?.isCurrent(next) == true })
         if interactionStore != nil { interactionStore = next.interactionStore }
         // Backgrounding stopped observation; a chat still on screen resumes with the new connection.
-        if isOnScreen { Task { await state.start() } }
+        if isOnScreen { resumeConversation() }
     }
     /// The chat is the page the user sees (top of its stack, in a window), possibly under a sheet.
     private var isOnScreen: Bool {
@@ -429,7 +434,7 @@ final class ConversationViewController: UIViewController, UITextViewDelegate, Re
     // MARK: Rendering
 
     private func render() {
-        guard isViewLoaded else { return }
+        guard isViewLoaded, canRender else { return }
         let connected = connected
         if lastConnected != connected {
             lastConnected = connected
@@ -452,15 +457,19 @@ final class ConversationViewController: UIViewController, UITextViewDelegate, Re
         let lines = [state.historyErrorText, state.errorText ?? uncertain, state.status.nilIfEmpty]
         statusLabel.textColor = (state.historyErrorText ?? state.errorText) != nil ? AppColors.error : AppColors.mutedText
         var seen = Set<String>()
-        statusLabel.text = lines.compactMap { $0 }.filter { seen.insert($0).inserted }.joined(separator: "\n")
+        let status = lines.compactMap { $0 }.filter { seen.insert($0).inserted }.joined(separator: "\n").nilIfEmpty
+        statusLabel.text = [status, state.turnNotice?.text].compactMap { $0 }.joined(separator: "\n")
         statusLabel.isHidden = statusLabel.text?.isEmpty != false
         // Polling clears and restores the same error while it reads; announce a text once until a
         // read succeeds without it, so VoiceOver is not interrupted every few seconds.
-        if let text = statusLabel.text?.nilIfEmpty {
-            if text != lastStatusAnnouncement { UIAccessibility.post(notification: .announcement, argument: text); lastStatusAnnouncement = text }
-        } else if !state.loading {
-            lastStatusAnnouncement = nil
+        var announcements: [String] = []
+        if let status, status != lastStatusAnnouncement { announcements.append(status) }
+        if status != nil || !state.loading { lastStatusAnnouncement = status }
+        if let notice = state.turnNotice, notice != lastAnnouncedNotice {
+            announcements.append(notice.text)
         }
+        lastAnnouncedNotice = state.turnNotice
+        if !announcements.isEmpty { announceStatus(announcements.joined(separator: "\n")) }
         renderChips()
         if composer.markedTextRange == nil, composer.text != state.text { composer.text = state.text }
         placeholder.isHidden = !composer.text.isEmpty
@@ -503,9 +512,10 @@ final class ConversationViewController: UIViewController, UITextViewDelegate, Re
         pendingSnapshots += 1
         dataSource.apply(snapshot, animatingDifferences: false) { [weak self] in
             guard let self else { return }
+            defer { self.pendingSnapshots -= 1 }
+            guard self.canRender else { return }
             // The whole page: a list laid out before the rows below it is moved by UIKit once more.
             self.view.layoutIfNeeded()
-            defer { self.pendingSnapshots -= 1 }
             guard !self.compactEditor else { return }
             defer { self.compactAnchor = nil; self.updateLatestButton() }
             if !self.didInitialScroll, !messages.isEmpty {
@@ -615,7 +625,7 @@ final class ConversationViewController: UIViewController, UITextViewDelegate, Re
         pinned = (end, end)
     }
     private func listWasLaidOut() {
-        guard !collection.isHidden else { return }
+        guard canRender, !collection.isHidden else { return }
         if listWidth != collection.bounds.width {
             if listWidth != nil { rowsWillResize() }
             listWidth = collection.bounds.width
@@ -655,7 +665,7 @@ final class ConversationViewController: UIViewController, UITextViewDelegate, Re
     /// is not the reader moving: the end, or the message being read, is put back at once, and again
     /// when the last rows have settled.
     private func rowsWillResize() {
-        guard didInitialScroll else { return }
+        guard canRender, didInitialScroll else { return }
         if resize == nil, glidingAtEnd, !collection.isTracking {
             // Reached before the rows changed: followed as it is once a bounce is over.
             pinnedToEnd = true; state.followsTail = true
@@ -667,7 +677,7 @@ final class ConversationViewController: UIViewController, UITextViewDelegate, Re
             for pause in [Duration.zero, .milliseconds(100)] {
                 try? await Task.sleep(for: pause)
                 guard !Task.isCancelled, let self else { return }
-                self.putBack(from)
+                if self.canRender { self.putBack(from) }
             }
             guard let self else { return }
             self.endResize()
@@ -735,7 +745,7 @@ final class ConversationViewController: UIViewController, UITextViewDelegate, Re
     }
     /// VoiceOver moves to the message the list now ends with.
     private func focusLatestMessage() {
-        guard UIAccessibility.isVoiceOverRunning, let id = lastMessageID, let index = dataSource.indexPath(for: id) else { return }
+        guard canRender, UIAccessibility.isVoiceOverRunning, let id = lastMessageID, let index = dataSource.indexPath(for: id) else { return }
         collection.layoutIfNeeded()
         if let cell = collection.cellForItem(at: index) { UIAccessibility.post(notification: .layoutChanged, argument: cell) }
     }
@@ -743,7 +753,7 @@ final class ConversationViewController: UIViewController, UITextViewDelegate, Re
     /// `readerAtBottom` from the list; called when a user or VoiceOver scroll ends. Not while rows take
     /// on another size: the list may only seem to be at its end, and `rowsWillResize` asks afterwards.
     private func readerPositionChanged() {
-        guard !collection.isHidden, resize == nil else { return }
+        guard canRender, !collection.isHidden, resize == nil else { return }
         let atEnd = isAtConversationEnd
         state.followsTail = atEnd; pinnedToEnd = atEnd
         if atEnd { pinned = (listEnd, collection.contentOffset.y) }
@@ -918,9 +928,23 @@ final class ConversationViewController: UIViewController, UITextViewDelegate, Re
         readerPositionChanged()
     }
     private func updateProtectedMessages() { state.protectedMessageIDs = Set([selectedMessage, accessibilityMessage].compactMap { $0 }) }
-    @objc private func backgrounded() { captureAnchor(); state.stopObserving() }
+    @objc private func backgrounded() {
+        suspended = true
+        captureAnchor()
+        endResize()
+        state.stopObserving()
+    }
     /// The local draft and saved messages come back at once; the subscription waits for the target.
-    @objc private func foregrounded() { if isOnScreen { Task { await state.start() } } }
+    @objc private func foregrounded() {
+        suspended = false
+        if isOnScreen { resumeConversation() }
+    }
+    private func resumeConversation() {
+        Task {
+            guard !suspended else { return }
+            await state.start()
+        }
+    }
     @objc private func accessibilityFocusChanged(_ notification: Notification) {
         var element = notification.userInfo?[UIAccessibility.focusedElementUserInfoKey] as? UIView
         var found: String?
@@ -941,7 +965,7 @@ final class ConversationViewController: UIViewController, UITextViewDelegate, Re
     /// Android returns accessibility focus to the originating message after its menu, the fork
     /// dialog or the full message page closes.
     private func returnFocus(to id: String) {
-        guard let index = dataSource.indexPath(for: id) else { return }
+        guard canRender, let index = dataSource.indexPath(for: id) else { return }
         if collection.cellForItem(at: index) == nil {
             collection.scrollToItem(at: index, at: .centeredVertically, animated: false); collection.layoutIfNeeded()
         }
@@ -973,7 +997,8 @@ final class ConversationViewController: UIViewController, UITextViewDelegate, Re
         var snapshot = dataSource.snapshot()
         snapshot.reconfigureItems([id])
         dataSource.apply(snapshot, animatingDifferences: false) { [weak self] in
-            if let self, let top, let index = self.dataSource.indexPath(for: id) {
+            guard let self, self.canRender else { return }
+            if let top, let index = self.dataSource.indexPath(for: id) {
                 self.collection.layoutIfNeeded()
                 if let frame = self.collection.layoutAttributesForItem(at: index)?.frame {
                     let end = self.listEnd
@@ -982,10 +1007,10 @@ final class ConversationViewController: UIViewController, UITextViewDelegate, Re
                 self.readerPositionChanged()
             }
             // Android keeps focus where it was: on the 展开全文/收起 control when that was used.
-            if fromButton, let path = self?.dataSource.indexPath(for: id),
-               let cell = self?.collection.cellForItem(at: path) as? MessageCell {
+            if fromButton, let path = self.dataSource.indexPath(for: id),
+               let cell = self.collection.cellForItem(at: path) as? MessageCell {
                 UIAccessibility.post(notification: .layoutChanged, argument: cell.expansionControl)
-            } else { self?.returnFocus(to: id) }
+            } else { self.returnFocus(to: id) }
         }
     }
     private func canRead(_ message: ConversationMessage) -> Bool { !message.hasHostFullContent || connected }
@@ -1078,7 +1103,7 @@ extension ConversationViewController: UICollectionViewDelegate {
         readerPositionChanged()
     }
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
-        guard scrollView === collection, isViewLoaded else { return }
+        guard scrollView === collection, isViewLoaded, canRender else { return }
         updateLatestButton()
     }
     func collectionView(_ collectionView: UICollectionView, didEndDisplaying cell: UICollectionViewCell, forItemAt indexPath: IndexPath) {

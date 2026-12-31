@@ -33,7 +33,10 @@ final class RemoteTaskTracker {
         let session: String
     }
     struct Entry: Equatable, Sendable {
+        let id = UUID()
         var latestAssistant: String?
+        let position: HistoryPosition?
+        let queued: Bool
         var receivedAssistant = false
         var observedRunning = false
         /// History re-reads on this connection that still found the task waiting to start.
@@ -50,6 +53,7 @@ final class RemoteTaskTracker {
     }
 
     private(set) var entries: [Key: Entry] = [:]
+    private var recentEnds: [(Key, String)] = []
     private(set) var binding: BindingID?
     private(set) var pending = Set<Key>()
     private var connection: Connection?
@@ -77,12 +81,21 @@ final class RemoteTaskTracker {
 
     // MARK: Chat side
 
-    /// Starts following a session. An existing entry keeps its baseline.
-    func track(binding: BindingID, mode: RemoteMode, session: String, latestAssistant: String?) {
+    func knownEnds(binding: BindingID, mode: RemoteMode, session: String) -> [String] {
+        guard self.binding == binding else { return [] }
+        let key = Key(mode: mode, session: session)
+        return recentEnds.compactMap { $0.0 == key ? $0.1 : nil }
+    }
+
+    /// Starts following a session. Only a new send replacing an idle task changes its baseline.
+    func track(binding: BindingID, mode: RemoteMode, session: String, latestAssistant: String?,
+               position: HistoryPosition? = nil, queued: Bool = false, replacingIdle: Bool = false, knownEnds: [String] = []) {
         adopt(binding)
         let key = Key(mode: mode, session: session)
-        guard entries[key] == nil else { return }
-        entries[key] = Entry(latestAssistant: latestAssistant)
+        // The chat can confirm the previous turn before our independent history request returns.
+        for turn in knownEnds { _ = recordEnd(key, turn: turn) }
+        guard replacingIdle || entries[key] == nil else { return }
+        entries[key] = Entry(latestAssistant: latestAssistant, position: position, queued: queued)
         pending.insert(key)
         wake()
     }
@@ -139,16 +152,17 @@ final class RemoteTaskTracker {
     /// Sign-out, account switch or revoked target access.
     func clear() {
         disconnected()
-        entries.removeAll(); pending.removeAll(); binding = nil
+        entries.removeAll(); pending.removeAll(); recentEnds.removeAll(); binding = nil
     }
 
     // MARK: State machine (Android `RemoteTaskTracker.handle` / `handleSnapshot`)
 
     @discardableResult
     func observe(_ event: RemoteEvent) -> Action {
-        guard let session = event.payload["sessionId"].stringValue,
-              let key = entries.keys.first(where: { $0.session == session && event.eventType.hasPrefix($0.mode.rawValue + ".") })
+        guard binding != nil, let session = event.payload["sessionId"].nonBlankString,
+              let mode = RemoteMode.allCases.first(where: { event.eventType.hasPrefix($0.rawValue + ".") })
         else { return .ignore }
+        let key = Key(mode: mode, session: session)
         let action: Action
         switch event.eventType {
         case key.mode.command("session.updated"): action = .refresh
@@ -156,9 +170,20 @@ final class RemoteTaskTracker {
         case key.mode.command("message.failed"): action = .stop
         default: return .ignore
         }
+        // Failure may arrive before the send receipt creates an entry.
+        if action != .refresh, let turn = event.payload["turnId"].nonBlankString, !recordEnd(key, turn: turn) { return .ignore }
+        guard entries[key] != nil else { return .ignore }
         if action == .refresh { entries[key]?.idleChecks = 0; pending.insert(key); wake() }
         else { entries.removeValue(forKey: key); pending.remove(key) }
         return action
+    }
+
+    // A terminal event can be replayed after another task in this session has started.
+    private func recordEnd(_ key: Key, turn: String) -> Bool {
+        guard !recentEnds.contains(where: { $0.0 == key && $0.1 == turn }) else { return false }
+        recentEnds.append((key, turn))
+        if recentEnds.count > 32 { recentEnds.removeFirst() }
+        return true
     }
 
     @discardableResult
@@ -180,7 +205,7 @@ final class RemoteTaskTracker {
 
     private func adopt(_ binding: BindingID) {
         guard self.binding != binding else { return }
-        entries.removeAll(); pending.removeAll(); self.binding = binding
+        entries.removeAll(); pending.removeAll(); recentEnds.removeAll(); self.binding = binding
     }
 
     private func wake() {
@@ -216,24 +241,43 @@ final class RemoteTaskTracker {
 
     /// Returns false while the task should be re-read again later.
     private func check(_ key: Key, connection: Connection) async -> Bool {
-        guard entries[key] != nil else { return true }
+        // A live event can end this task and a new send can reuse the key during the read.
+        guard let id = entries[key]?.id else { return true }
         let repository = repositories[key.mode] ?? ConversationRepository(gateway: connection.gateway, mode: key.mode)
         repositories[key.mode] = repository
         let page: MessagePage
         do { page = try await repository.page(session: key.session) }
         catch {
-            guard epoch == connection.epoch, entries[key] != nil else { return true }
+            guard epoch == connection.epoch, connection.isCurrent(), entries[key]?.id == id else { return true }
             // Android retries every failed read; only a session the host no longer has is dropped.
             if RemoteErrorText.code(error) == "session_not_found" { entries.removeValue(forKey: key); return true }
             // Failed reads count towards the same bound, so an unreadable task is not polled forever.
             entries[key]?.idleChecks += 1
             return (entries[key]?.idleChecks ?? 0) >= maximumIdleChecks
         }
-        guard epoch == connection.epoch, connection.isCurrent(), entries[key] != nil else { return true }
-        switch handleSnapshot(mode: key.mode, session: key.session, latestAssistant: page.latestAssistantMessageID, generating: page.generating) {
+        guard epoch == connection.epoch, connection.isCurrent(), let entry = entries[key], entry.id == id else { return true }
+        // A partial answer followed by a failure must not trigger completion feedback.
+        if page.tailConnected, page.generating == false, let end = page.terminalNotice {
+            if entry.awaitingStart, recentEnds.contains(where: { $0.0 == key && $0.1 == end.turnID }) {
+                entries[key]?.idleChecks += 1
+                return (entries[key]?.idleChecks ?? 0) >= maximumIdleChecks
+            }
+            let partial = page.latestAssistantMessageID != entry.latestAssistant && end.turnID != nil &&
+                page.messages.contains { $0.id == page.latestAssistantMessageID && $0.turnID == end.turnID }
+            if partial || !entry.awaitingStart || page.hasNewTerminalNotice(after: entry.position, queued: entry.queued) {
+                if let turn = end.turnID { _ = recordEnd(key, turn: turn) }
+                untrack(binding: connection.binding, mode: key.mode, session: key.session)
+                return true
+            }
+        }
+        // The chat may have started the next send before it saw this task's final answer.
+        let turnID = page.messages.last { $0.id == page.latestAssistantMessageID }?.turnID
+        let replay = recentEnds.contains { $0.0 == key && $0.1 == turnID }
+        switch handleSnapshot(mode: key.mode, session: key.session,
+                              latestAssistant: replay ? nil : page.latestAssistantMessageID, generating: page.generating) {
         case .completed:
-            let latest = page.latestAssistantMessageID
-            feedback(.completed(mode: key.mode, turnID: page.messages.last { $0.id == latest }?.turnID))
+            if let turnID { _ = recordEnd(key, turn: turnID) }
+            feedback(.completed(mode: key.mode, turnID: turnID))
         case .newMessage: feedback(.newMessage)
         case .ignore, .refresh, .stop: break
         }

@@ -90,6 +90,11 @@ struct ConversationMessage: Sendable, Identifiable, Equatable {
     let totalBytes: Int64
     let version: String?
     let turnID: String?
+    let noticeKind: String?
+    var endsTurn: Bool {
+        guard role == "system", let kind = noticeKind, kind != "retrying", kind != "compacted" else { return false }
+        return RemoteErrorText.turnText(kind) != nil
+    }
     let canFork: Bool
     let canCopy: Bool
     let turnIndex: Int
@@ -114,6 +119,7 @@ struct ConversationMessage: Sendable, Identifiable, Equatable {
         guard totalBytes >= 0, content.utf8.count <= 11 * 1_024 * 1_024 else { throw TransportError.invalidResponse }
         version = value["contentVersion"].nonemptyString
         turnID = value["turnId"].nonBlankString
+        noticeKind = value["noticeKind"].nonBlankString
         canFork = value["actions"]["forkFromTurn"].boolValue == true && turnID != nil
         canCopy = value["actions"]["copy"].boolValue ?? !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         turnIndex = Int(clamping: value["turnIndex"].intValue ?? 0)
@@ -135,6 +141,33 @@ struct MessagePage: Sendable {
     /// Android `CodingRemoteRepository.loadMessagePage`: the host value, otherwise the last
     /// assistant message only when this page reaches the tail.
     let latestAssistantMessageID: String?
+
+    // A displayed mode change or context compaction can follow the turn's actual result.
+    var terminalNotice: ConversationMessage? {
+        guard let tail = messages.last(where: { $0.role != "system" || $0.turnID != nil || $0.noticeKind != nil }) else { return nil }
+        if tail.endsTurn { return tail }
+        guard tail.noticeKind == "compacted", let turn = tail.turnID,
+              let result = messages.last(where: { $0.turnID == turn && $0.noticeKind != "compacted" }),
+              result.endsTurn else { return nil }
+        return result
+    }
+
+    /// A failure can precede any assistant reply, and its live event may be lost on disconnect.
+    /// An idle snapshot of the preceding turn is not evidence that a queued send finished.
+    func hasNewTerminalNotice(after position: HistoryPosition?, queued: Bool) -> Bool {
+        guard tailConnected, generating == false, let position,
+              let end = terminalNotice, let endIndex = messages.lastIndex(where: { $0.id == end.id }) else { return false }
+        let start: Int
+        if let previous = position.afterMessageId {
+            guard let index = messages.firstIndex(where: { $0.id == previous }) else { return false }
+            start = index + 1
+        } else {
+            guard !hasOlder else { return false }
+            start = 0
+        }
+        guard start <= endIndex else { return false }
+        return !queued || (end.turnID != nil && messages[start...endIndex].contains { $0.role == "user" && $0.turnID == end.turnID })
+    }
 
     init(_ value: JSONValue, legacy: Bool = false) throws {
         guard let array = value["messages"].arrayValue else { throw TransportError.invalidResponse }

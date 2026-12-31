@@ -33,6 +33,18 @@ final class ConversationState {
     private(set) var awaitingStart = false
     /// Android `composerStatusText`: "消息已排队" and other send/stop outcomes.
     private(set) var status = ""
+    /// Visible until the corresponding system message arrives, also when the turn has no saved history.
+    struct TurnNotice: Equatable {
+        let id: String?
+        let turnID: String?
+        let kind: String
+        let text: String
+
+        func covered(by message: ConversationMessage) -> Bool {
+            message.id == id || (kind == "retrying" && turnID != nil && message.turnID == turnID && message.endsTurn)
+        }
+    }
+    private(set) var turnNotice: TurnNotice?
     /// Send, stop and draft failures (Android `composerStatusText`). History reads report through
     /// `historyErrorText` and `loadFailureText` instead.
     private(set) var errorText: String?
@@ -70,9 +82,12 @@ final class ConversationState {
     private var observationGeneration: UInt64 = 0
     private var refreshQueued = false
     private var startBaseline: String?
+    private var startPosition: HistoryPosition?
+    private var queuedStart = false
     private var trackingRequested = false
     /// Turn-end events seen for this session; a send compares it across its awaits.
     private var turnEnds: UInt64 = 0
+    private var endedTurns: [String] = []
     private let refreshDelay: Duration
     private var loadWaiters: [CheckedContinuation<Void, Never>] = []
     /// The last failed history read; cleared by the next successful one.
@@ -210,12 +225,42 @@ final class ConversationState {
             // A rewritten history has no comparable end: neither local messages nor send positions carry over.
             pendingMessages.removeAll(); claimedMessageIDs.removeAll(); confirmedOperations.removeAll()
             fallbackTasks.values.forEach { $0.cancel() }; fallbackTasks.removeAll()
+            turnNotice = nil
+            endedTurns.removeAll()
             knownTail = nil; conversationEvents &+= 1
             onChange?()
         }
         let finished = [mode.command("message.completed"), mode.command("message.failed")].contains(event.eventType)
         if target == conversation.id, finished || event.eventType == mode.command("session.updated") {
+            let id = event.payload["noticeId"].nonBlankString
+            let turnID = event.payload["turnId"].nonBlankString
+            // A delayed terminal event already in history cannot finish a newer turn.
+            if let id, window.messages.contains(where: { $0.id == id }) { return }
+            if let turnID, endedTurns.contains(turnID) {
+                // Let a more specific reason replace the generic error for this same turn.
+                if let id, id == turnNotice?.id, turnNotice?.kind == "failed",
+                   let kind = event.payload["noticeKind"].nonBlankString, let text = RemoteErrorText.turnText(kind) {
+                    turnNotice = TurnNotice(id: id, turnID: turnID, kind: kind, text: text)
+                    onChange?()
+                }
+                scheduleRefresh()
+                return
+            }
+            if finished, let turnID { recordEnd(turnID) }
             conversationEvents &+= 1
+            if event.eventType == mode.command("message.completed") || event.payload["turnStarted"].boolValue == true {
+                turnNotice = nil
+            } else if let kind = event.payload["noticeKind"].nonBlankString, let text = RemoteErrorText.turnText(kind) {
+                let notice = TurnNotice(id: id, turnID: turnID, kind: kind, text: text)
+                if !window.messages.contains(where: notice.covered),
+                   id == nil || id != turnNotice?.id || kind != "failed" {
+                    turnNotice = notice
+                }
+            } else if finished && !stopping && turnNotice == nil {
+                // Old hosts use this same event for a failure and a user interruption.
+                turnNotice = TurnNotice(id: nil, turnID: turnID, kind: "legacy", text: "本轮已停止或失败，请在电脑端查看详情。")
+            }
+            if !finished { onChange?() }
         }
         // Android `isCurrentGenerationFinishedEvent`: hosts without a `generating` flag still end here.
         if target == conversation.id, finished {
@@ -230,6 +275,11 @@ final class ConversationState {
         }
         scheduleRefresh()
     }
+    private func recordEnd(_ turnID: String) {
+        guard !endedTurns.contains(turnID) else { return }
+        endedTurns.append(turnID)
+        if endedTurns.count > 16 { endedTurns.removeFirst() }
+    }
     func stopObserving() {
         started = false; observationGeneration &+= 1; eventTask?.cancel(); refreshTask?.cancel()
         eventTask = nil; refreshTask = nil; loadGeneration &+= 1; loading = false
@@ -240,7 +290,12 @@ final class ConversationState {
         let anchor = followsTail ? nil : hostReadingAnchor, offset = readingOffset, expansion = expansion
         let previous = saveTask
         let drafts = drafts, key = key
-        saveTask = Task { try await previous?.value; try await drafts.saveReadingAnchor(key, messageId: anchor, offset: offset, expansion: expansion) }
+        saveTask = Task {
+            // A draft write failure must still block sending. A failed reading position must not.
+            try await previous?.value
+            do { try await drafts.saveReadingAnchor(key, messageId: anchor, offset: offset, expansion: expansion) }
+            catch { await Diagnostics.shared.record(stage: .storage, outcome: .failed, code: .storage) }
+        }
     }
     func edit(text: String, items: [DraftInputItem]? = nil) {
         self.text = text
@@ -318,13 +373,14 @@ final class ConversationState {
                 after: direction == .newer ? window.newer : nil,
                 anchor: anchor)
             // Android: a reading anchor the host no longer knows falls back to the latest page.
-            if anchor != nil, !page.anchorFound {
+            let missingAnchor = anchor != nil && !page.anchorFound
+            if missingAnchor {
                 guard generation == loadGeneration, isCurrent() else { abandonLoad(generation); return }
                 events = conversationEvents; historyRequests &+= 1; request = historyRequests
                 page = try await repository.page(session: conversation.id)
-                readingAnchor = nil
             }
             guard generation == loadGeneration, isCurrent() else { abandonLoad(generation); return }
+            if missingAnchor, readingAnchor == anchor { readingAnchor = nil }
             // An older page says nothing about the end of the conversation.
             let reachesTail = direction != .older && page.tailConnected
             if reachesTail { noteTail(page, events: events) }
@@ -337,10 +393,16 @@ final class ConversationState {
                 try window.merge(page, direction: direction, protecting: protectedMessageIDs)
                 if reachesTail { confirmed = reconcilePendingMessages(page, request: request) }
             }
+            if let notice = turnNotice {
+                let answered = notice.kind == "retrying" && events == conversationEvents && reachesTail &&
+                    page.generating == false && notice.turnID != nil &&
+                    page.messages.contains { $0.role == "assistant" && $0.turnID == notice.turnID }
+                if answered || window.messages.contains(where: notice.covered) { turnNotice = nil }
+            }
             loaded = true
             readFailure = nil
             if kind != .refresh { needsRetryLatest = false }
-            applyGenerating(page)
+            if events == conversationEvents { applyGenerating(page) }
         } catch {
             guard generation == loadGeneration, isCurrent() else { abandonLoad(generation); return }
             if direction != .replace, let code = RemoteErrorText.code(error), ["history_changed", "invalid_cursor"].contains(code) {
@@ -366,14 +428,24 @@ final class ConversationState {
     /// An accepted turn stays "running" until the host starts it or answers (Android tracker
     /// `awaitingStart`); a queued turn may still return the previous idle history.
     private func applyGenerating(_ page: MessagePage) {
+        let end = page.terminalNotice
+        let turnID = end == nil ? page.messages.last { $0.id == page.latestAssistantMessageID }?.turnID : end?.turnID
         if awaitingStart {
             let answered = page.latestAssistantMessageID != nil && page.latestAssistantMessageID != startBaseline
-            if page.generating == true || answered { awaitingStart = false }
+            let replayedEnd = turnID.map { endedTurns.contains($0) } ?? false
+            if page.generating == true || (!replayedEnd && (answered || page.hasNewTerminalNotice(after: startPosition, queued: queuedStart))) {
+                awaitingStart = false
+            }
         }
         if !awaitingStart { generating = page.generating ?? generating }
         if page.generating == false { stopping = false }
+        // The post-acceptance refresh must still recognise an answer seen before its receipt.
+        if !sending, !awaitingStart, page.tailConnected, page.generating == false, let turnID {
+            recordEnd(turnID)
+        }
         updateTracking()
     }
+
     private func updateTracking() {
         if generating {
             if !trackingRequested { trackTask() }
@@ -383,18 +455,19 @@ final class ConversationState {
             trackingRequested = false
         }
     }
-    private func trackTask() {
-        taskTracker?.track(binding: key.bindingID, mode: mode, session: conversation.id, latestAssistant: latestAssistantMessageID)
+    private func trackTask(position: HistoryPosition? = nil, queued: Bool = false, replacingIdle: Bool = false) {
+        taskTracker?.track(binding: key.bindingID, mode: mode, session: conversation.id, latestAssistant: latestAssistantMessageID,
+                           position: position, queued: queued, replacingIdle: replacingIdle, knownEnds: endedTurns)
         trackingRequested = true
     }
     func send() async {
         guard !sending, !stopping, isCurrent() else { return }
+        turnNotice = nil
         sending = true; errorText = nil; status = ""; onChange?()
-        defer { sending = false; onChange?() }
         // A send before the chat appeared reads the saved draft (and its submission) first.
         if !draftLoaded {
             await loadDraft()
-            guard draftLoaded else { return }
+            guard draftLoaded else { sending = false; onChange?(); return }
         }
         var active: DraftSubmission?
         do {
@@ -418,6 +491,11 @@ final class ConversationState {
                     // Best effort: without it a later visit cannot recognise an uncertain send.
                     _ = try? await drafts.recordSubmissionPosition(key, requestId: submitted.requestId, position: position)
                 }
+            }
+            // Snapshot the tracker's prior completions before dispatch. An end during send can belong to this request.
+            guard isCurrent() else { throw TransportError.disconnected }
+            for turn in taskTracker?.knownEnds(binding: key.bindingID, mode: mode, session: conversation.id) ?? [] {
+                recordEnd(turn)
             }
             let baseline = latestAssistantMessageID
             let endsBeforeSend = turnEnds
@@ -492,15 +570,18 @@ final class ConversationState {
                 _ = try? await drafts.resolveSubmission(key, requestId: requestID, outcome: .accepted)
             }
         }
-        if isCurrent() { preferences.notify(.messageSent) }
+        guard isCurrent() else { return }
+        preferences.notify(.messageSent)
         status = receipt.dispatchMode == "queue" ? "消息已排队" : ""
         // Android sets generating immediately and starts following the task. A turn-end event
         // that already arrived during the awaits above must not be overwritten.
         followsTail = true; readingAnchor = nil
         if turnEnds == endsBeforeSend {
+            let wasIdle = !generating
             generating = true; awaitingStart = true; startBaseline = baseline
-            trackingRequested = false
-            trackTask()
+            startPosition = submitted.position
+            queuedStart = receipt.dispatchMode == "queue"
+            trackTask(position: startPosition, queued: queuedStart, replacingIdle: wasIdle && !queuedStart)
         }
     }
     func stopGeneration() async {

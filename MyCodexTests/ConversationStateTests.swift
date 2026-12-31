@@ -33,6 +33,26 @@ final class ConversationStateTests: XCTestCase {
         XCTAssertEqual(saved.submission?.status, .accepted)
         state.stopObserving()
     }
+    func testOldAcceptanceSettlesItsDraftWithoutReplacingAnotherTargetsTasks() async throws {
+        let gateway = SendGateway()
+        let scope = StateScope()
+        let (state, drafts) = try makeState(files: ConversationMemoryFiles(), gateway: gateway, isCurrent: { scope.current })
+        let tracker = RemoteTaskTracker { _ in }
+        state.taskTracker = tracker
+        state.edit(text: "旧目标")
+        let send = Task { await state.send() }
+        while await gateway.sends == 0 { await Task.yield() }
+        scope.current = false
+        let other = BindingID(tenantId: "tenant", hostId: "other", deviceId: "device")
+        tracker.track(binding: other, mode: .coding, session: "other", latestAssistant: nil)
+        await gateway.finish(.success(()))
+        await send.value
+        let saved = try await drafts.load(state.key)
+        XCTAssertEqual(saved.submission?.status, .accepted)
+        XCTAssertEqual(tracker.binding, other)
+        XCTAssertTrue(tracker.isTracking(mode: .coding, session: "other"))
+        XCTAssertFalse(state.sending)
+    }
     func testResponseLossKeepsUncertainDraftAndIdenticalResendReusesOperation() async throws {
         let gateway = SendGateway()
         let (state, drafts) = try makeState(files: ConversationMemoryFiles(), gateway: gateway)
@@ -132,15 +152,50 @@ final class ConversationStateTests: XCTestCase {
         XCTAssertEqual(saved.readingAnchor, "u1", "The reading position survives the offline visit")
     }
     func testFailedDraftPersistencePreventsWireSend() async throws {
-        let files = ConversationMemoryFiles(); files.failWrites = true
-        let gateway = SendGateway()
-        let (state, _) = try makeState(files: files, gateway: gateway)
+        let files = ConversationMemoryFiles()
+        let gateway = HistoryGateway()
+        let (state, drafts) = try makeState(files: files, gateway: gateway)
+        try await drafts.edit(state.key, text: "旧草稿", inputItems: [])
+        await state.start()
+        files.failWrites = true
         state.edit(text: "不能丢失")
+        await waitUntil { state.errorText != nil }
+        files.failWrites = false
+        state.stopObserving()
         await state.send()
-        assertCount( await gateway.sends, 0)
+        let requests = await gateway.requests
+        XCTAssertFalse(requests.contains("send"), "Never send the older saved text")
         XCTAssertEqual(state.text, "不能丢失")
         XCTAssertNotNil(state.errorText)
         state.stopObserving()
+    }
+    func testRejectedReadingPositionDoesNotBlockTheNextSave() async throws {
+        let (state, drafts) = try makeState(files: ConversationMemoryFiles(), gateway: SendGateway())
+        await state.start()
+        state.followsTail = false
+        state.readingAnchor = "first"
+        state.readingOffset = .infinity // DraftStore rejects a non-finite offset.
+        state.stopObserving()
+        state.readingAnchor = "second"
+        state.readingOffset = 17
+        state.stopObserving()
+        await waitUntil { try await drafts.load(state.key).readingAnchor == "second" }
+        let saved = try await drafts.load(state.key)
+        XCTAssertEqual(saved.readingOffset, 17)
+    }
+    func testBackgroundDuringFallbackCannotClearNewReadingPosition() async throws {
+        let gateway = HistoryGateway()
+        let state = try makeHistoryState(gateway)
+        state.followsTail = false
+        state.readingAnchor = "missing"
+        await gateway.onFallback {
+            state.readingAnchor = "visible"
+            state.readingOffset = 23
+            state.stopObserving()
+        }
+        await state.refresh()
+        XCTAssertEqual(state.readingAnchor, "visible")
+        XCTAssertEqual(state.readingOffset, 23)
     }
     func testInvalidatedOlderCursorReloadsAroundReaderInsteadOfAskingUser() async throws {
         let gateway = HistoryGateway()
@@ -178,6 +233,111 @@ final class ConversationStateTests: XCTestCase {
         XCTAssertFalse(state.generating, "message.completed ends the run for hosts without a generating flag")
         state.stopObserving()
     }
+    func testTurnNoticesAreScopedSafeAndHandOffToHistory() async throws {
+        let gateway = HistoryGateway()
+        let state = try makeHistoryState(gateway)
+        await state.start()
+        defer { state.stopObserving() }
+        func notice(_ kind: String, _ id: String, session: String = "history", turn: String = "t") -> RemoteEvent {
+            RemoteEvent(eventType: kind == "retrying" ? "coding.session.updated" : "coding.message.failed",
+                        payload: .object(["sessionId": .string(session), "turnId": .string(turn),
+                                          "noticeKind": .string(kind), "noticeId": .string(id),
+                                          "noticeText": .string("private provider details")]))
+        }
+        await gateway.emit(notice("retrying", "r"))
+        for _ in 0..<100 where state.turnNotice == nil { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertTrue(state.turnNotice?.text.contains("重试") == true)
+        await gateway.emit(notice("quota", "n1"))
+        await gateway.emit(notice("interrupted", "other", session: "other"))
+        for _ in 0..<100 where state.turnNotice?.id != "n1" { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertEqual(state.turnNotice?.text, RemoteErrorText.text("turn_quota"))
+        XCTAssertTrue(state.turnNotice?.text.contains("额度") == true)
+        XCTAssertFalse(state.generating)
+        await gateway.setFailureRow()
+        await state.refresh()
+        XCTAssertNil(state.turnNotice)
+        await gateway.emit(notice("quota", "n1"))
+        await gateway.emit(notice("interrupted", "n2", turn: "t2"))
+        for _ in 0..<100 where state.turnNotice?.id != "n2" { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertEqual(state.turnNotice?.text, "当前响应已中断。")
+        await gateway.emit(notice("quota", "n1"))
+        await gateway.emit(RemoteEvent(eventType: "coding.session.updated", payload: .object(["sessionId": .string("history")])))
+        try await Task.sleep(for: .milliseconds(20))
+        XCTAssertEqual(state.turnNotice?.id, "n2")
+        XCTAssertEqual(state.displayedMessages.filter { $0.id == "n1" && $0.author == "系统" }.count, 1)
+        XCTAssertNil(RemoteErrorText.turnText("secret"))
+    }
+    func testDelayedFailureCannotOverrideNewRetryAndIdleAnswerClearsIt() async throws {
+        let gateway = HistoryGateway()
+        let state = try makeHistoryState(gateway)
+        await state.start()
+        defer { state.stopObserving() }
+        let failure = RemoteEvent(eventType: "coding.message.failed", payload: .object([
+            "sessionId": .string("history"), "turnId": .string("old"),
+            "noticeKind": .string("quota"), "noticeId": .string("n1")
+        ]))
+        await gateway.emit(failure)
+        for _ in 0..<100 where state.turnNotice == nil { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertEqual(state.turnNotice?.id, "n1")
+        await gateway.emit(RemoteEvent(eventType: "coding.session.updated", payload: .object([
+            "sessionId": .string("history"), "turnId": .string("turn-a2"), "turnStarted": .bool(true)
+        ])))
+        await gateway.emit(RemoteEvent(eventType: "coding.session.updated", payload: .object([
+            "sessionId": .string("history"), "turnId": .string("turn-a2"),
+            "noticeKind": .string("retrying"), "noticeId": .string("r")
+        ])))
+        await gateway.emit(failure)
+        for _ in 0..<100 where state.turnNotice?.id != "r" { try await Task.sleep(for: .milliseconds(5)) }
+        await state.refresh()
+        XCTAssertEqual(state.turnNotice?.id, "r")
+        await gateway.setLatestAssistant("a2", generating: false)
+        await state.refresh()
+        XCTAssertNil(state.turnNotice)
+        XCTAssertFalse(state.generating)
+    }
+    func testFailureSavedAfterTheNextSendCannotEndThatSend() async throws {
+        let gateway = HistoryGateway()
+        let state = try makeHistoryState(gateway)
+        await state.start()
+        defer { state.stopObserving() }
+        await gateway.emit(RemoteEvent(eventType: "coding.message.failed", payload: .object([
+            "sessionId": .string("history"), "turnId": .string("t"),
+            "noticeKind": .string("quota"), "noticeId": .string("n1")
+        ])))
+        for _ in 0..<100 where state.turnNotice == nil { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertEqual(state.turnNotice?.id, "n1")
+        state.edit(text: "下一轮")
+        await state.send()
+        await gateway.setFailureRow()
+        await state.refresh()
+        XCTAssertTrue(state.awaitingStart)
+        XCTAssertTrue(state.generating)
+    }
+    func testMissedFailureBeforeFirstReplyEndsAwaitingStartAndRetryNotice() async throws {
+        let gateway = HistoryGateway()
+        let state = try makeHistoryState(gateway)
+        await state.start()
+        defer { state.stopObserving() }
+        state.edit(text: "会失败的消息")
+        await state.send()
+        XCTAssertTrue(state.awaitingStart)
+        await gateway.emit(RemoteEvent(eventType: "coding.session.updated", payload: .object([
+            "sessionId": .string("history"), "turnId": .string("t"),
+            "noticeKind": .string("retrying"), "noticeId": .string("retry")
+        ])))
+        for _ in 0..<100 where state.turnNotice == nil { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertNotNil(state.turnNotice)
+        await gateway.setFailureRow()
+        await state.refresh()
+        XCTAssertFalse(state.awaitingStart)
+        XCTAssertFalse(state.generating)
+        XCTAssertNil(state.turnNotice)
+        state.edit(text: "下一轮")
+        await state.send()
+        await state.refresh()
+        XCTAssertTrue(state.awaitingStart, "The previous failure must not finish a new turn")
+    }
+
     func testTurnEndArrivingBeforeAcceptanceDoesNotLeaveChatRunning() async throws {
         let gateway = HistoryGateway()
         let state = try makeHistoryState(gateway)
@@ -190,17 +350,75 @@ final class ConversationStateTests: XCTestCase {
         XCTAssertFalse(state.awaitingStart)
         state.stopObserving()
     }
+    func testTrackerCanConfirmPreviousAnswerBeforeChatReceivesIt() async throws {
+        let gateway = HistoryGateway()
+        let state = try makeHistoryState(gateway)
+        let tracker = RemoteTaskTracker { _ in }
+        state.taskTracker = tracker
+        await state.start()
+        defer { state.stopObserving() }
+        tracker.track(binding: state.key.bindingID, mode: .coding, session: "history", latestAssistant: "a1")
+        let prior = RemoteEvent(eventType: "coding.message.completed", payload: .object([
+            "sessionId": .string("history"), "turnId": .string("turn-a2")
+        ]))
+        XCTAssertEqual(tracker.observe(prior), .completed)
+        await gateway.setLatestAssistant("a2", generating: false)
+        state.edit(text: "下一轮")
+        await state.send()
+        XCTAssertTrue(state.generating)
+        XCTAssertTrue(state.awaitingStart)
+        XCTAssertTrue(tracker.isTracking(mode: .coding, session: "history"))
+    }
+
+    func testReconnectedAnswerProtectsTheNextSendFromLateTerminalEvents() async throws {
+        let gateway = HistoryGateway()
+        let state = try makeHistoryState(gateway)
+        let tracker = RemoteTaskTracker { _ in }
+        state.taskTracker = tracker
+        await state.start()
+        defer { state.stopObserving() }
+        state.edit(text: "第一轮")
+        await state.send()
+        state.stopObserving()
+        await gateway.setLatestAssistant("a2", generating: false)
+        await state.start()
+        XCTAssertFalse(state.generating)
+        let olderTask = try XCTUnwrap(tracker.entries.values.first?.id)
+        state.edit(text: "第二轮")
+        await state.send()
+        let newerTask = try XCTUnwrap(tracker.entries.values.first?.id)
+        XCTAssertNotEqual(olderTask, newerTask)
+        for type in ["coding.message.completed", "coding.message.failed"] {
+            let late = RemoteEvent(eventType: type, payload: .object([
+                "sessionId": .string("history"), "turnId": .string("turn-a2")
+            ]))
+            await gateway.emit(late)
+            XCTAssertEqual(tracker.observe(late), .ignore)
+        }
+        XCTAssertEqual(tracker.entries.values.first?.id, newerTask)
+        await gateway.emit(RemoteEvent(eventType: "coding.session.updated", payload: .object([
+            "sessionId": .string("history"), "turnId": .string("next"), "noticeKind": .string("retrying")
+        ])))
+        await waitUntil { state.turnNotice?.turnID == "next" }
+        XCTAssertTrue(state.generating)
+        XCTAssertTrue(state.awaitingStart)
+        await gateway.emit(RemoteEvent(eventType: "coding.message.completed", payload: .object([
+            "sessionId": .string("history"), "turnId": .string("next")
+        ])))
+        await waitUntil { !state.generating }
+    }
     private func makeHistoryState(_ gateway: HistoryGateway) throws -> ConversationState {
         let conversation = try Conversation(.object(["id": .string("history"), "workspaceId": .string("workspace")]))
         return ConversationState(repository: ConversationRepository(gateway: gateway, mode: .coding), conversation: conversation, mode: .coding,
             binding: BindingID(tenantId: UUID().uuidString, hostId: UUID().uuidString, deviceId: UUID().uuidString),
             drafts: DraftStore(files: ConversationMemoryFiles()), refreshDelay: .seconds(60), isCurrent: { true })
     }
-    private func makeState(files: ConversationMemoryFiles, gateway: SendGateway) throws -> (ConversationState, DraftStore) {
+    private func makeState(files: ConversationMemoryFiles, gateway: any RemoteGateway,
+                           isCurrent: @escaping @MainActor () -> Bool = { true }) throws -> (ConversationState, DraftStore) {
         let drafts = DraftStore(files: files)
         let conversation = try Conversation(.object(["id": .string("session"), "title": .string("测试"), "workspaceId": .string("workspace")]))
         let state = ConversationState(repository: ConversationRepository(gateway: gateway, mode: .coding), conversation: conversation, mode: .coding,
-            binding: BindingID(tenantId: UUID().uuidString, hostId: UUID().uuidString, deviceId: UUID().uuidString), drafts: drafts, isCurrent: { true })
+            binding: BindingID(tenantId: UUID().uuidString, hostId: UUID().uuidString, deviceId: UUID().uuidString), drafts: drafts, isCurrent: isCurrent)
         return (state, drafts)
     }
     private func assertCount(_ awaitValue: Int, _ expected: Int, file: StaticString = #filePath, line: UInt = #line) {
@@ -254,9 +472,13 @@ private final class ConversationMemoryFiles: DraftFileStore, @unchecked Sendable
 private actor HistoryGateway: RemoteGateway {
     private(set) var requests: [String] = []
     private var olderError: String?
+    private var fallback: (@MainActor @Sendable () -> Void)?
+    func onFallback(_ action: @escaping @MainActor @Sendable () -> Void) { fallback = action }
     private var latestAssistant = "a1"
     private var generating: Bool? = false
     private var streams: [AsyncStream<RemoteEvent>.Continuation] = []
+    private var failureRow = false
+    func setFailureRow() { failureRow = true }
     private var failTurnDuringSend = false
     func setFailTurnDuringSend(_ value: Bool) { failTurnDuringSend = value }
     func setOlderError(_ code: String?) { olderError = code }
@@ -274,11 +496,26 @@ private actor HistoryGateway: RemoteGateway {
             } else { requests.append("latest") }
             var payload: [String: JSONValue] = ["messages": .array([
                 .object(["id": .string("u1"), "role": .string("user"), "content": .string("问题")]),
-                .object(["id": .string(latestAssistant), "role": .string("assistant"), "content": .string("回答")])]),
+                .object(["id": .string(latestAssistant), "role": .string("assistant"),
+                         "turnId": .string("turn-" + latestAssistant), "content": .string("回答")])]),
                 "hasOlder": .bool(true), "olderCursor": .string("older"), "tailConnected": .bool(true), "historyRevision": .string("r")]
+            if failureRow {
+                let notice: JSONValue = .object(["id": .string("n1"), "role": .string("system"),
+                                                 "turnId": .string("t"), "noticeKind": .string("quota"), "content": .string("额度已用完")])
+                payload["messages"] = .array((payload["messages"]?.arrayValue ?? []) + [notice])
+            }
+            if let fallback {
+                if command.payload["anchorMessageId"].stringValue != nil {
+                    payload["anchorFound"] = .bool(false)
+                } else {
+                    self.fallback = nil
+                    await fallback()
+                }
+            }
             if let generating { payload["generating"] = .bool(generating) }
             return RemoteEvent(eventType: "coding.messages.list.result", payload: .object(payload))
         case "coding.message.send":
+            requests.append("send")
             if failTurnDuringSend {
                 emit(RemoteEvent(eventType: "coding.message.failed", payload: .object(["sessionId": .string("history")])))
                 // Let the chat's event task handle the failure before the acceptance arrives.

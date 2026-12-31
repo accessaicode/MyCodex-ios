@@ -4,6 +4,55 @@ import XCTest
 
 @MainActor
 final class ConversationViewportTests: XCTestCase {
+    func testLegacyFailureIsAnnouncedOncePerSendEvenWithoutTurnIDs() async throws {
+        let fixture = try await makeFixture(count: 2)
+        defer { fixture.close() }
+        var announcements: [String] = []
+        fixture.controller.announceStatus = { announcements.append($0) }
+        for attempt in 1...2 {
+            fixture.state.edit(text: "第\(attempt)次")
+            await fixture.state.send()
+            await fixture.gateway.emit(RemoteEvent(eventType: "coding.message.failed",
+                payload: .object(["sessionId": .string("viewport-session")])))
+            await eventually { fixture.state.turnNotice?.kind == "legacy" }
+            await fixture.state.refresh()
+            XCTAssertEqual(announcements.count, attempt)
+        }
+        XCTAssertEqual(announcements, Array(repeating: "本轮已停止或失败，请在电脑端查看详情。", count: 2))
+    }
+    func testBackgroundPausesConversationRenderingUntilForeground() async throws {
+        let harness = try await EnvironmentHarness.make(signedIn: false)
+        defer { harness.cleanup() }
+        let environment = harness.environment()
+        let fixture = try await makeFixture(onScreen: true)
+        defer { fixture.close() }
+        fixture.window.rootViewController = nil
+        fixture.controller.environment = environment
+        fixture.window.rootViewController = UINavigationController(rootViewController: fixture.controller)
+        let composer = try XCTUnwrap(find(fixture.controller.view, id: "conversation.input") as? UITextView)
+        let collection = try XCTUnwrap(find(fixture.controller.view, id: "conversation.messages") as? UICollectionView)
+        await eventually { collection.numberOfSections > 0 && collection.numberOfItems(inSection: 0) == 40 }
+        try await settle(fixture)
+        fixture.state.edit(text: "稍后继续")
+        environment.enterBackground()
+        XCTAssertTrue(composer.text.isEmpty)
+        NotificationCenter.default.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
+        // Simulate an in-flight change. UIKit can still lay out the old snapshot.
+        await fixture.gateway.setCount(2)
+        await fixture.state.refresh()
+        XCTAssertEqual(fixture.state.displayedMessages.count, 2)
+        XCTAssertEqual(collection.numberOfItems(inSection: 0), 40)
+        if collection.numberOfItems(inSection: 0) == 40 {
+            let index = IndexPath(item: 10, section: 0)
+            collection.scrollToItem(at: index, at: .top, animated: false)
+            collection.layoutIfNeeded()
+            XCTAssertNotNil(collection.cellForItem(at: index))
+        }
+        environment.enterForeground()
+        XCTAssertTrue(composer.text.isEmpty)
+        NotificationCenter.default.post(name: UIApplication.willEnterForegroundNotification, object: nil)
+        await eventually { composer.text == "稍后继续" && collection.numberOfItems(inSection: 0) == 2 }
+    }
     func testComposerScrollingPreservesTailFollowingAndReadingAnchor() async throws {
         let fixture = try await makeFixture()
         defer { fixture.close() }
@@ -1201,8 +1250,13 @@ private actor ViewportGateway: RemoteGateway {
     private var removed: Int?
     /// Takes the last message away and lists newer ones up to `count` instead.
     func replaceLast(count: Int) { removed = self.count - 1; self.count = count }
-    func events() -> AsyncStream<RemoteEvent> { AsyncStream { _ in } }
+    private var stream: AsyncStream<RemoteEvent>.Continuation?
+    func events() -> AsyncStream<RemoteEvent> { AsyncStream { stream = $0 } }
+    func emit(_ event: RemoteEvent) { stream?.yield(event) }
     func request(_ command: RemoteCommand) async throws -> RemoteEvent {
+        if command.type == "coding.message.send" {
+            return RemoteEvent(eventType: "coding.message.accepted", payload: .object(["accepted": .bool(true)]))
+        }
         if command.type == "host.capabilities.get" {
             return RemoteEvent(eventType: "host.capabilities.result", payload: .object(["capabilities": .array([.string("conversation.messages.pagination.v1")])]))
         }
