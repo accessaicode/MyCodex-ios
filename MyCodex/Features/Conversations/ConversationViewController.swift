@@ -87,6 +87,8 @@ final class ConversationViewController: UIViewController, UITextViewDelegate, Re
     /// `.environmentChanged`, or its shell's.
     weak var environment: AppEnvironment?
     private var suspended = false
+    /// The rows got another width or text size while the page was not rendered.
+    private var missedResize = false
     private var canRender: Bool { !suspended && (environment ?? shell?.environment)?.isForeground != false }
     var showSettings: (@MainActor () -> Void)?
     /// No longer used by the chat: "＋" presents the insert sheet itself (Android `CodingAttachmentSheet`).
@@ -136,8 +138,9 @@ final class ConversationViewController: UIViewController, UITextViewDelegate, Re
                 return cell
             }
             // A backgrounded list can still request a cell from its last applied snapshot.
-            guard let self, let message = self.renderedMessages[id],
-                  let cell = collection.dequeueReusableCell(withReuseIdentifier: "message", for: index) as? MessageCell else { return nil }
+            guard let cell = collection.dequeueReusableCell(withReuseIdentifier: "message", for: index) as? MessageCell else { return nil }
+            // A row that is just being removed: UIKit raises an exception when it gets no cell.
+            guard let self, let message = self.renderedMessages[id] else { return cell }
             cell.configure(message, collapsible: MessagePreview.isCollapsible(message.content, role: message.role), expanded: self.state.expansion.isExpanded(id),
                            toggle: { [weak self] in self?.toggleExpansion(id) })
             let actions = self.messageAccessibilityActions(message)
@@ -444,8 +447,9 @@ final class ConversationViewController: UIViewController, UITextViewDelegate, Re
         let connected = connected
         if lastConnected != connected {
             lastConnected = connected
-            if !connected { UIAccessibility.post(notification: .announcement, argument: offlineLabel.text) }
+            if !connected, let text = offlineLabel.text { announceStatus(text) }
         }
+        makeUpMissedResize()
         // Android closes the insert sheet when the connection drops.
         if !connected, let sheet = insertSheet, presentedViewController === sheet, !sheet.isBeingDismissed {
             insertSheet = nil; dismiss(animated: true)
@@ -631,7 +635,12 @@ final class ConversationViewController: UIViewController, UITextViewDelegate, Re
         pinned = (end, end)
     }
     private func listWasLaidOut() {
-        guard canRender, !collection.isHidden else { return }
+        guard !collection.isHidden else { return }
+        guard canRender else {
+            if listWidth != nil, listWidth != collection.bounds.width { missedResize = true }
+            return
+        }
+        makeUpMissedResize()
         if listWidth != collection.bounds.width {
             if listWidth != nil { rowsWillResize() }
             listWidth = collection.bounds.width
@@ -671,7 +680,8 @@ final class ConversationViewController: UIViewController, UITextViewDelegate, Re
     /// is not the reader moving: the end, or the message being read, is put back at once, and again
     /// when the last rows have settled.
     private func rowsWillResize() {
-        guard canRender, didInitialScroll else { return }
+        guard didInitialScroll else { return }
+        guard canRender else { missedResize = true; return }
         if resize == nil, glidingAtEnd, !collection.isTracking {
             // Reached before the rows changed: followed as it is once a bounce is over.
             pinnedToEnd = true; state.followsTail = true
@@ -691,16 +701,23 @@ final class ConversationViewController: UIViewController, UITextViewDelegate, Re
             if !self.pinnedToEnd, !self.collection.isTracking { self.readerPositionChanged() }
         }, from)
     }
+    /// Back in the foreground: `readingPlace` is still the one from before.
+    private func makeUpMissedResize() {
+        guard missedResize else { return }
+        missedResize = false
+        rowsWillResize()
+    }
     private func endResize() {
         guard let resize else { return }
         resize.task.cancel(); self.resize = nil
         pendingSnapshots -= 1
-        if let id = accessibilityMessage, dataSource.indexPath(for: id).flatMap(collection.cellForItem) == nil {
+        // Interrupted by leaving the app, the rows come back later.
+        if !missedResize, let id = accessibilityMessage, dataSource.indexPath(for: id).flatMap(collection.cellForItem) == nil {
             accessibilityMessage = nil; updateProtectedMessages()
         }
     }
     /// Its rows are recycled and come back while the list takes on another width or text size.
-    private var isResizing: Bool { resize != nil || listWidth != collection.bounds.width }
+    private var isResizing: Bool { resize != nil || missedResize || listWidth != collection.bounds.width }
     private func putBack(_ place: ReadingPlace?) {
         guard !collection.isHidden, !collection.isTracking else { return }
         // A list that got shorter may be on its way back from beyond its end.
@@ -936,11 +953,14 @@ final class ConversationViewController: UIViewController, UITextViewDelegate, Re
     private func updateProtectedMessages() { state.protectedMessageIDs = Set([selectedMessage, accessibilityMessage].compactMap { $0 }) }
     @objc private func backgrounded() {
         suspended = true
+        // Leaving the foreground always disconnects; the return is not another lost connection.
+        if lastConnected != nil { lastConnected = false }
         // A new reply may have arrived while VoiceOver kept an earlier message in view.
         if !focusAllowsFollowing, !isAtConversationEnd {
             pinnedToEnd = false; state.followsTail = false
         }
         captureAnchor()
+        if resize != nil { missedResize = true }
         endResize()
         accessibilityMessage = nil; updateProtectedMessages()
         state.stopObserving()
@@ -948,6 +968,8 @@ final class ConversationViewController: UIViewController, UITextViewDelegate, Re
     /// The local draft and saved messages come back at once; the subscription waits for the target.
     @objc private func foregrounded() {
         suspended = false
+        // Rows that already have their new size need no layout by themselves.
+        if missedResize { collection.setNeedsLayout() }
         if isOnScreen { resumeConversation() }
     }
     private func resumeConversation() {

@@ -338,6 +338,82 @@ final class ConversationStateTests: XCTestCase {
         XCTAssertTrue(state.awaitingStart, "The previous failure must not finish a new turn")
     }
 
+    /// A 9.0.0 host lists no row for a turn that failed before its first reply.
+    func testStartedTurnThatLeftNothingInTheHistoryIsOverOnceTheHostIsIdle() async throws {
+        for mode in ["start", "steer"] {
+            let gateway = HistoryGateway()
+            await gateway.setDispatchMode(mode)
+            let state = try makeHistoryState(gateway)
+            await state.start()
+            // The app leaves while the message is sent, and misses the failure.
+            await gateway.onSend { state.stopObserving() }
+            state.edit(text: "没有回复就失败")
+            await state.send()
+            XCTAssertTrue(state.generating, mode)
+            XCTAssertTrue(state.awaitingStart, mode)
+            await state.start()
+            XCTAssertFalse(state.generating, mode)
+            XCTAssertFalse(state.awaitingStart, mode)
+            state.stopObserving()
+        }
+        // A queued message has no turn yet, so the idle history before it says nothing.
+        let gateway = HistoryGateway()
+        await gateway.setDispatchMode("queue")
+        let state = try makeHistoryState(gateway)
+        await state.start()
+        defer { state.stopObserving() }
+        state.edit(text: "排队")
+        await state.send()
+        await state.refresh()
+        XCTAssertTrue(state.awaitingStart)
+        XCTAssertTrue(state.generating)
+    }
+    func testReadStartedBeforeTheReceiptCannotEndTheNewTurn() async throws {
+        let gateway = HistoryGateway()
+        await gateway.setDispatchMode("start")
+        let state = try makeHistoryState(gateway)
+        await state.start()
+        defer { state.stopObserving() }
+        await gateway.holdNextRead()
+        let read = Task { await state.refresh() }
+        for _ in 0..<200 { if await gateway.isHoldingRead { break }; try await Task.sleep(for: .milliseconds(5)) }
+        let holding = await gateway.isHoldingRead
+        XCTAssertTrue(holding)
+        await gateway.setLatestAssistant("a1", generating: true)
+        state.edit(text: "新任务")
+        let send = Task { await state.send() }
+        await waitUntil { state.awaitingStart }
+        await gateway.releaseRead(generating: false)
+        await read.value
+        XCTAssertTrue(state.generating, "The idle page was asked for before the turn started")
+        await send.value
+        XCTAssertTrue(state.generating)
+        XCTAssertFalse(state.awaitingStart)
+    }
+    func testNoticeOfAnotherTurnOrAFinishedRetryIsCleared() async throws {
+        let gateway = HistoryGateway()
+        let state = try makeHistoryState(gateway)
+        await state.start()
+        defer { state.stopObserving() }
+        func event(_ type: String, _ turn: String, _ kind: String? = nil) -> RemoteEvent {
+            var payload: [String: JSONValue] = ["sessionId": .string("history"), "turnId": .string(turn)]
+            if let kind { payload["noticeKind"] = .string(kind); payload["noticeId"] = .string(turn + kind) }
+            return RemoteEvent(eventType: "coding." + type, payload: .object(payload))
+        }
+        await gateway.emit(event("message.failed", "one"))
+        await waitUntil { state.turnNotice?.kind == "legacy" }
+        // Late news of the failed turn keeps its notice; the next turn clears it.
+        await gateway.emit(event("session.updated", "one"))
+        try await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(state.turnNotice?.kind, "legacy")
+        await gateway.emit(event("session.updated", "two"))
+        await waitUntil { state.turnNotice == nil }
+        await gateway.emit(event("session.updated", "two", "retrying"))
+        await waitUntil { state.turnNotice?.kind == "retrying" }
+        await gateway.emit(event("session.updated", "two"))
+        await waitUntil { state.turnNotice == nil }
+    }
+
     func testTurnEndArrivingBeforeAcceptanceDoesNotLeaveChatRunning() async throws {
         let gateway = HistoryGateway()
         let state = try makeHistoryState(gateway)
@@ -479,6 +555,15 @@ private actor HistoryGateway: RemoteGateway {
     private var streams: [AsyncStream<RemoteEvent>.Continuation] = []
     private var failureRow = false
     func setFailureRow() { failureRow = true }
+    private var dispatchMode: String?
+    func setDispatchMode(_ value: String) { dispatchMode = value }
+    private var sending: (@MainActor @Sendable () -> Void)?
+    func onSend(_ action: @escaping @MainActor @Sendable () -> Void) { sending = action }
+    private var holdsNextRead = false
+    private var heldRead: CheckedContinuation<Bool, Never>?
+    var isHoldingRead: Bool { heldRead != nil }
+    func holdNextRead() { holdsNextRead = true }
+    func releaseRead(generating: Bool) { heldRead?.resume(returning: generating); heldRead = nil }
     private var failTurnDuringSend = false
     func setFailTurnDuringSend(_ value: Bool) { failTurnDuringSend = value }
     func setOlderError(_ code: String?) { olderError = code }
@@ -513,15 +598,22 @@ private actor HistoryGateway: RemoteGateway {
                 }
             }
             if let generating { payload["generating"] = .bool(generating) }
+            if holdsNextRead {
+                holdsNextRead = false
+                payload["generating"] = .bool(await withCheckedContinuation { heldRead = $0 })
+            }
             return RemoteEvent(eventType: "coding.messages.list.result", payload: .object(payload))
         case "coding.message.send":
             requests.append("send")
+            if let sending { await sending() }
             if failTurnDuringSend {
                 emit(RemoteEvent(eventType: "coding.message.failed", payload: .object(["sessionId": .string("history")])))
                 // Let the chat's event task handle the failure before the acceptance arrives.
                 try await Task.sleep(for: .milliseconds(80))
             }
-            return RemoteEvent(eventType: "coding.message.accepted", payload: .object(["accepted": .bool(true)]))
+            var receipt: [String: JSONValue] = ["accepted": .bool(true)]
+            if let dispatchMode { receipt["dispatchMode"] = .string(dispatchMode) }
+            return RemoteEvent(eventType: "coding.message.accepted", payload: .object(receipt))
         default:
             throw TransportError.remote("unsupported_command")
         }

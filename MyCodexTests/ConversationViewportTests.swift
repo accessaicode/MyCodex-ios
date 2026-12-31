@@ -104,6 +104,60 @@ final class ConversationViewportTests: XCTestCase {
         try await settle(fixture)
         XCTAssertTrue(collection.indexPathsForVisibleItems.contains(index))
     }
+    /// The app reconnects by itself after it returns, so only a loss seen in the foreground is announced.
+    func testReturningToTheAppDoesNotAnnounceALostConnection() async throws {
+        let connection = Connection()
+        let fixture = try await makeFixture(isCurrent: { connection.up })
+        defer { fixture.close() }
+        var announcements: [String] = []
+        fixture.controller.announceStatus = { announcements.append($0) }
+        fixture.state.onChange?()
+        NotificationCenter.default.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
+        connection.up = false
+        fixture.state.onChange?()
+        NotificationCenter.default.post(name: UIApplication.willEnterForegroundNotification, object: nil)
+        fixture.state.onChange?()
+        XCTAssertEqual(announcements, [])
+        connection.up = true; fixture.state.onChange?()
+        connection.up = false; fixture.state.onChange?()
+        XCTAssertEqual(announcements.count, 1)
+    }
+    /// The text size is changed in Settings, and an iPad window is resized for its snapshots.
+    func testResizingInTheBackgroundKeepsTheEndOrTheReadersPlace() async throws {
+        let fixture = try await makeFixture(tail: (1...80).map { "第 \($0) 行合成消息" }.joined(separator: "\n"), onScreen: true)
+        defer { fixture.close() }
+        let collection = try XCTUnwrap(find(fixture.controller.view, id: "conversation.messages") as? UICollectionView)
+        await eventually { collection.numberOfSections > 0 && collection.numberOfItems(inSection: 0) == 40 }
+        try await settle(fixture)
+        func reply() -> CGRect { collection.layoutAttributesForItem(at: IndexPath(item: 39, section: 0))?.frame ?? .zero }
+        func share() -> CGFloat { (collection.contentOffset.y - reply().minY) / reply().height }
+        func end() -> CGFloat { collection.contentSize.height + collection.adjustedContentInset.bottom - collection.bounds.height }
+        let changes: [(String, [() -> Void])] = [
+            ("larger text", [{ fixture.window.traitOverrides.preferredContentSizeCategory = .accessibilityLarge }]),
+            ("smaller text", [{ fixture.window.traitOverrides.preferredContentSizeCategory = .large }]),
+            ("wider", [{ fixture.window.frame.size.width = 700 }]),
+            ("narrower", [{ fixture.window.frame.size.width = 375 }]),
+            ("wider and back", [{ fixture.window.frame.size.width = 812 }, { fixture.window.frame.size.width = 375 }]),
+        ]
+        for reading in [false, true] {
+            for (name, steps) in changes {
+                if reading {
+                    fixture.controller.scrollViewWillBeginDragging(collection)
+                    for _ in 0..<2 { collection.contentOffset.y = reply().minY + reply().height * 0.4; try await settle(fixture) }
+                    fixture.controller.scrollViewDidEndDecelerating(collection)
+                }
+                let before = share()
+                NotificationCenter.default.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
+                for step in steps { step(); fixture.window.layoutIfNeeded(); try await settle(fixture) }
+                NotificationCenter.default.post(name: UIApplication.willEnterForegroundNotification, object: nil)
+                try await settleResize(fixture)
+                try await settleResize(fixture)
+                XCTAssertEqual(fixture.state.followsTail, !reading, name)
+                if reading { XCTAssertEqual(share(), before, accuracy: 0.01, name) }
+                else { XCTAssertEqual(collection.contentOffset.y, end(), accuracy: 1, name) }
+            }
+        }
+    }
     func testComposerScrollingPreservesTailFollowingAndReadingAnchor() async throws {
         let fixture = try await makeFixture()
         defer { fixture.close() }
@@ -921,6 +975,31 @@ final class ConversationViewportTests: XCTestCase {
         }
     }
 
+    /// The same when the size changes while the app is in the background.
+    func testResizingInTheBackgroundKeepsTheMessageVoiceOverIsOn() async throws {
+        let fixture = try await makeFixture(onScreen: true)
+        defer { fixture.close() }
+        let collection = try XCTUnwrap(find(fixture.controller.view, id: "conversation.messages") as? UICollectionView)
+        await eventually { collection.numberOfSections > 0 && collection.numberOfItems(inSection: 0) == 40 }
+        try await settle(fixture)
+        let index = collection.indexPathsForVisibleItems.sorted()[1]
+        focus(try XCTUnwrap(collection.cellForItem(at: index)))
+        let changes: [(String, [() -> Void])] = [
+            ("larger text", [{ fixture.window.traitOverrides.preferredContentSizeCategory = .accessibilityLarge }]),
+            ("smaller text", [{ fixture.window.traitOverrides.preferredContentSizeCategory = .large }]),
+            ("turned and back", [{ fixture.window.frame.size = CGSize(width: 812, height: 375) }, { fixture.window.frame.size = CGSize(width: 375, height: 812) }]),
+        ]
+        for (name, steps) in changes {
+            NotificationCenter.default.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
+            for step in steps { step(); fixture.window.layoutIfNeeded(); try await settle(fixture) }
+            NotificationCenter.default.post(name: UIApplication.willEnterForegroundNotification, object: nil)
+            try await Task.sleep(for: .milliseconds(300))
+            let frame = try XCTUnwrap(collection.layoutAttributesForItem(at: index)).frame.offsetBy(dx: 0, dy: -collection.contentOffset.y)
+            XCTAssertGreaterThan(min(frame.maxY, collection.bounds.height) - max(frame.minY, 0), 20, name)
+            XCTAssertEqual(fixture.state.protectedMessageIDs, ["m\(index.item)"], name)
+        }
+    }
+
     /// New replies push the oldest rows off the page while VoiceOver is on an earlier message:
     /// that moves the list, but the reader did not leave the end.
     func testFollowingResumesAfterThePageMovedOn() async throws {
@@ -1196,7 +1275,7 @@ final class ConversationViewportTests: XCTestCase {
 
     /// `onScreen` puts the window in the app's scene, so the system lays it out between updates.
     private func makeFixture(count: Int = 40, tail: String? = nil, log: String? = nil, pageStart: Int = 0, tallBeforePage: String? = nil,
-                             onScreen: Bool = false) async throws -> ViewportFixture {
+                             onScreen: Bool = false, isCurrent: @escaping @MainActor () -> Bool = { true }) async throws -> ViewportFixture {
         let gateway = ViewportGateway(count: count, tail: tail, log: log, pageStart: pageStart, tallBeforePage: tallBeforePage)
         let files = MemoryDraftFiles(), drafts = DraftStore(files: files)
         let suite = "com.mycodex.mobile.viewport-tests." + UUID().uuidString
@@ -1204,7 +1283,7 @@ final class ConversationViewportTests: XCTestCase {
         let conversation = try Conversation(.object(["id": .string("viewport-session"), "workspaceId": .string("workspace"), "title": .string("阅读位置验证")]))
         let state = ConversationState(repository: ConversationRepository(gateway: gateway, mode: .coding), conversation: conversation, mode: .coding,
             binding: BindingID(tenantId: UUID().uuidString, hostId: UUID().uuidString, deviceId: UUID().uuidString), drafts: drafts,
-            preferences: LocalPreferences(defaults: defaults), isCurrent: { true })
+            preferences: LocalPreferences(defaults: defaults), isCurrent: isCurrent)
         await state.start()
         let controller = ConversationViewController(state: state)
         let scene = onScreen ? UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first : nil
@@ -1273,6 +1352,9 @@ private struct Glide {
     }
     func end() { if let before { object_setClass(list, before) } }
 }
+
+@MainActor
+private final class Connection { var up = true }
 
 @MainActor
 private struct ViewportFixture {

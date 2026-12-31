@@ -84,6 +84,9 @@ final class ConversationState {
     private var startBaseline: String?
     private var startPosition: HistoryPosition?
     private var queuedStart = false
+    /// The last history request before the host confirmed a turn it had already started. A later
+    /// read that is idle means that turn is over, also when it left nothing in the history.
+    private var startedAfterRequest: UInt64?
     private var trackingRequested = false
     /// Turn-end events seen for this session; a send compares it across its awaits.
     private var turnEnds: UInt64 = 0
@@ -259,6 +262,10 @@ final class ConversationState {
             } else if finished && !stopping && turnNotice == nil {
                 // Old hosts use this same event for a failure and a user interruption.
                 turnNotice = TurnNotice(id: nil, turnID: turnID, kind: "legacy", text: "本轮已停止或失败，请在电脑端查看详情。")
+            } else if !finished, let turnID, let shown = turnNotice, let old = shown.turnID,
+                      (shown.kind == "legacy" && old != turnID) || (shown.kind == "retrying" && old == turnID) {
+                // Another turn is running (old hosts send no `turnStarted`), or the retry got through.
+                turnNotice = nil
             }
             if !finished { onChange?() }
         }
@@ -402,7 +409,7 @@ final class ConversationState {
             loaded = true
             readFailure = nil
             if kind != .refresh { needsRetryLatest = false }
-            if events == conversationEvents { applyGenerating(page) }
+            if events == conversationEvents { applyGenerating(page, request: request) }
         } catch {
             guard generation == loadGeneration, isCurrent() else { abandonLoad(generation); return }
             if direction != .replace, let code = RemoteErrorText.code(error), ["history_changed", "invalid_cursor"].contains(code) {
@@ -427,13 +434,14 @@ final class ConversationState {
     }
     /// An accepted turn stays "running" until the host starts it or answers (Android tracker
     /// `awaitingStart`); a queued turn may still return the previous idle history.
-    private func applyGenerating(_ page: MessagePage) {
+    private func applyGenerating(_ page: MessagePage, request: UInt64) {
         let end = page.terminalNotice
         let turnID = end == nil ? page.messages.last { $0.id == page.latestAssistantMessageID }?.turnID : end?.turnID
         if awaitingStart {
             let answered = page.latestAssistantMessageID != nil && page.latestAssistantMessageID != startBaseline
             let replayedEnd = turnID.map { endedTurns.contains($0) } ?? false
-            if page.generating == true || (!replayedEnd && (answered || page.hasNewTerminalNotice(after: startPosition, queued: queuedStart))) {
+            let over = page.generating == false && startedAfterRequest.map { request > $0 } == true
+            if page.generating == true || over || (!replayedEnd && (answered || page.hasNewTerminalNotice(after: startPosition, queued: queuedStart))) {
                 awaitingStart = false
             }
         }
@@ -540,6 +548,7 @@ final class ConversationState {
     private func accepted(_ submitted: DraftSubmission, receipt: ConversationRepository.SendReceipt, submittedRevision: UInt64,
                           baseline: String?, endsBeforeSend: UInt64) async {
         confirmedOperations.remove(submitted.operationId)
+        let acceptedAfterRequest = historyRequests
         updatePending(submitted.operationId) { pending in
             pending.outcome = .accepted
             pending.acceptedAfterRequest = historyRequests
@@ -581,6 +590,7 @@ final class ConversationState {
             generating = true; awaitingStart = true; startBaseline = baseline
             startPosition = submitted.position
             queuedStart = receipt.dispatchMode == "queue"
+            startedAfterRequest = ["start", "steer"].contains(receipt.dispatchMode) ? acceptedAfterRequest : nil
             trackTask(position: startPosition, queued: queuedStart, replacingIdle: wasIdle && !queuedStart)
         }
     }
