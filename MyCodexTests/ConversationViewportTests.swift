@@ -979,6 +979,7 @@ final class ConversationViewportTests: XCTestCase {
     func testResizingInTheBackgroundKeepsTheMessageVoiceOverIsOn() async throws {
         let fixture = try await makeFixture(onScreen: true)
         defer { fixture.close() }
+        fixture.controller.isVoiceOverRunning = { true }
         let collection = try XCTUnwrap(find(fixture.controller.view, id: "conversation.messages") as? UICollectionView)
         await eventually { collection.numberOfSections > 0 && collection.numberOfItems(inSection: 0) == 40 }
         try await settle(fixture)
@@ -997,6 +998,47 @@ final class ConversationViewportTests: XCTestCase {
             let frame = try XCTUnwrap(collection.layoutAttributesForItem(at: index)).frame.offsetBy(dx: 0, dy: -collection.contentOffset.y)
             XCTAssertGreaterThan(min(frame.maxY, collection.bounds.height) - max(frame.minY, 0), 20, name)
             XCTAssertEqual(fixture.state.protectedMessageIDs, ["m\(index.item)"], name)
+        }
+    }
+
+    /// The phone is locked with VoiceOver on a message near the end, and a long reply comes in before or
+    /// after that. The message stays on screen although VoiceOver does not report the focus again, and the
+    /// end is followed once the focus left. VoiceOver turned off meanwhile does not hold the list.
+    func testAReplyWhileAwayDoesNotMoveTheMessageVoiceOverIsOn() async throws {
+        for (running, before) in [(true, false), (true, true), (false, false)] {
+            let fixture = try await makeFixture(onScreen: true)
+            defer { fixture.close() }
+            fixture.controller.isVoiceOverRunning = { running }
+            fixture.window.rootViewController = nil
+            fixture.window.rootViewController = UINavigationController(rootViewController: fixture.controller)
+            let collection = try XCTUnwrap(find(fixture.controller.view, id: "conversation.messages") as? UICollectionView)
+            await eventually { collection.numberOfSections > 0 && collection.numberOfItems(inSection: 0) == 40 && !fixture.state.loading }
+            try await settle(fixture)
+            func gap() -> CGFloat { collection.contentSize.height + collection.adjustedContentInset.bottom - collection.bounds.height - collection.contentOffset.y }
+            let index = IndexPath(item: 38, section: 0)
+            focus(try XCTUnwrap(collection.cellForItem(at: index)))
+            let offset = collection.contentOffset.y
+            func reply() async {
+                await fixture.gateway.setCount(41)
+                await fixture.gateway.setTail(String(repeating: "新回复\n", count: 60))
+            }
+            if before {
+                await reply(); await fixture.state.refresh()
+                await eventually { collection.numberOfItems(inSection: 0) == 41 }
+                try await settle(fixture)
+            }
+            NotificationCenter.default.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
+            XCTAssertTrue(fixture.state.protectedMessageIDs.isEmpty)
+            if !before { await reply() }
+            NotificationCenter.default.post(name: UIApplication.willEnterForegroundNotification, object: nil)
+            await eventually { collection.numberOfItems(inSection: 0) == 41 && !fixture.state.loading }
+            try await settle(fixture); try await settle(fixture)
+            if running {
+                XCTAssertEqual(collection.contentOffset.y, offset, accuracy: 1, "\(before)")
+                XCTAssertEqual(fixture.state.protectedMessageIDs, ["m38"], "\(before)")
+                focus(fixture.controller.view)
+            }
+            await eventually { gap() < 1 && fixture.state.followsTail && fixture.state.protectedMessageIDs.isEmpty }
         }
     }
 

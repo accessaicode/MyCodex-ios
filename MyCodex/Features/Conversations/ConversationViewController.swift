@@ -59,6 +59,8 @@ final class ConversationViewController: UIViewController, UITextViewDelegate, Re
     private var renderedChips: [DraftInputItem] = []
     private var selectedMessage: String?
     private var accessibilityMessage: String?
+    /// Where VoiceOver was when the app left the foreground, and whether the end was being followed.
+    private var leftByVoiceOver: (message: String, following: Bool)?
     private var renderedMessages: [String: ConversationMessage] = [:]
     private var deferredMessages = false
     private var composerLimit: NSLayoutConstraint!
@@ -74,6 +76,7 @@ final class ConversationViewController: UIViewController, UITextViewDelegate, Re
     private var lastStatusAnnouncement: String?
     private var lastAnnouncedNotice: ConversationState.TurnNotice?
     var announceStatus: @MainActor (String) -> Void = { UIAccessibility.post(notification: .announcement, argument: $0) }
+    var isVoiceOverRunning: @MainActor () -> Bool = { UIAccessibility.isVoiceOverRunning }
     private var storeObserver: (store: InteractionStore, id: UUID)?
     private var pendingRequest: PendingInteraction?
     private weak var insertSheet: UINavigationController?
@@ -711,8 +714,7 @@ final class ConversationViewController: UIViewController, UITextViewDelegate, Re
         guard let resize else { return }
         resize.task.cancel(); self.resize = nil
         pendingSnapshots -= 1
-        // Interrupted by leaving the app, the rows come back later.
-        if !missedResize, let id = accessibilityMessage, dataSource.indexPath(for: id).flatMap(collection.cellForItem) == nil {
+        if let id = accessibilityMessage, dataSource.indexPath(for: id).flatMap(collection.cellForItem) == nil {
             accessibilityMessage = nil; updateProtectedMessages()
         }
     }
@@ -768,7 +770,7 @@ final class ConversationViewController: UIViewController, UITextViewDelegate, Re
     }
     /// VoiceOver moves to the message the list now ends with.
     private func focusLatestMessage() {
-        guard canRender, UIAccessibility.isVoiceOverRunning, let id = lastMessageID, let index = dataSource.indexPath(for: id) else { return }
+        guard canRender, isVoiceOverRunning(), let id = lastMessageID, let index = dataSource.indexPath(for: id) else { return }
         collection.layoutIfNeeded()
         if let cell = collection.cellForItem(at: index) { UIAccessibility.post(notification: .layoutChanged, argument: cell) }
     }
@@ -955,6 +957,7 @@ final class ConversationViewController: UIViewController, UITextViewDelegate, Re
         suspended = true
         // Leaving the foreground always disconnects; the return is not another lost connection.
         if lastConnected != nil { lastConnected = false }
+        leftByVoiceOver = accessibilityMessage.map { ($0, pinnedToEnd) }
         // A new reply may have arrived while VoiceOver kept an earlier message in view.
         if !focusAllowsFollowing, !isAtConversationEnd {
             pinnedToEnd = false; state.followsTail = false
@@ -968,6 +971,12 @@ final class ConversationViewController: UIViewController, UITextViewDelegate, Re
     /// The local draft and saved messages come back at once; the subscription waits for the target.
     @objc private func foregrounded() {
         suspended = false
+        // VoiceOver is still there until it reports another element, which it may do late or not at all.
+        if isVoiceOverRunning(), let left = leftByVoiceOver {
+            accessibilityMessage = left.message; updateProtectedMessages()
+            if left.following { pinnedToEnd = true; state.followsTail = true }
+        }
+        leftByVoiceOver = nil
         // Rows that already have their new size need no layout by themselves.
         if missedResize { collection.setNeedsLayout() }
         if isOnScreen { resumeConversation() }
@@ -992,7 +1001,7 @@ final class ConversationViewController: UIViewController, UITextViewDelegate, Re
     }
     /// VoiceOver that was turned off no longer holds the list at a message.
     @objc private func voiceOverChanged() {
-        guard canRender, !UIAccessibility.isVoiceOverRunning, accessibilityMessage != nil else { return }
+        guard canRender, !isVoiceOverRunning(), accessibilityMessage != nil else { return }
         accessibilityMessage = nil; updateProtectedMessages()
         refreshAfterFocusChange()
     }
