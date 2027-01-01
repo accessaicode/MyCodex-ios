@@ -82,6 +82,10 @@ final class LocalPreferences {
         get { defaults.string(forKey: "appearance") ?? "system" }
         set { defaults.set(newValue, forKey: "appearance") }
     }
+    var simplifyMarkdown: Bool {
+        get { defaults.object(forKey: "simplifyMarkdown") as? Bool ?? true }
+        set { defaults.set(newValue, forKey: "simplifyMarkdown") }
+    }
     var completionSound: Bool {
         get { soundEnabled(.turnCompleted) }
         set { setSound(.turnCompleted, enabled: newValue) }

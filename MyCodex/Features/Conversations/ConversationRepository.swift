@@ -298,6 +298,19 @@ actor ConversationRepository {
               values.allSatisfy({ $0.stringValue != nil }) else { throw TransportError.invalidResponse }
         capabilities = Set(values.compactMap(\.stringValue))
     }
+    func activityResponse(session: String, id: String? = nil, cursor: String? = nil, statusOnly: Bool = false) async throws -> JSONValue {
+        try await probeCapabilities()
+        guard capabilities?.contains("conversation.activities.v1") == true else { throw TransportError.remote("unsupported_command") }
+        let type = id == nil ? "session.activities.list" : "session.activity.read"
+        var payload: [String: JSONValue] = ["sessionId": .string(session)]
+        if let id { payload["activityId"] = .string(id) }
+        if let cursor { payload["cursor"] = .string(cursor) }
+        if statusOnly { payload["statusOnly"] = .bool(true) }
+        let result = try await call(type, payload: payload, expecting: type + ".result")
+        guard result["sessionId"].stringValue == session else { throw TransportError.invalidResponse }
+        return result
+    }
+
     func page(session: String, before: String? = nil, after: String? = nil, anchor: String? = nil) async throws -> MessagePage {
         try await probeCapabilities()
         let paged = capabilities?.contains("conversation.messages.pagination.v1") == true

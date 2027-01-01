@@ -94,6 +94,12 @@ private final class LocalSettingsViewController: SettingsListController {
             Section(title: "主题", rows: themes.map { value, title in
                 Row(id: "theme." + value, title: title, action: { [weak self] in self?.selectTheme(value) }, selected: value == current)
             }),
+            Section(title: "消息", rows: [
+                Row(id: "messages.simplifyMarkdown", title: "简化 Markdown 格式", switchOn: preferences.simplifyMarkdown, switched: { [weak self] on in
+                    self?.preferences.simplifyMarkdown = on
+                    self?.repaint()
+                })
+            ], footer: "简化助手回复的显示和朗读，复制时保留原文。"),
             Section(title: "通知", rows: [
                 Row(id: "notifications.system", title: "系统通知", detail: notificationDetail, action: { [weak self] in
                     self?.manageNotifications()

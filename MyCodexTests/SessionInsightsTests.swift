@@ -8,6 +8,108 @@ final class SessionInsightsTests: XCTestCase {
         .object(["sessionId": .string("session-1"), "title": .string("测试会话"), "goalVersion": .string("none")].merging(extra) { $1 })
     }
 
+    @MainActor
+    func testReadableAssistantReplyUsesLocalPreferenceAndKeepsCode() throws {
+        let suite = "test.markdown." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = LocalPreferences(defaults: defaults)
+        XCTAssertTrue(settings.simplifyMarkdown)
+        let raw = "# **标题**\n> - [文档](https://example.org/a(b)) 和 `x_y`\n```sh\necho **x** | cat\n```\n|列|状态|\n|:---|---:|\n|a|*完成*|"
+        XCTAssertEqual(ReadableMarkdown.display(raw, assistant: true, enabled: settings.simplifyMarkdown),
+                       "标题\n文档 和 x_y\necho **x** | cat\n列，状态\na，完成")
+        XCTAssertEqual(ReadableMarkdown.display(raw, assistant: false, enabled: true), raw)
+        settings.simplifyMarkdown = false
+        XCTAssertFalse(LocalPreferences(defaults: defaults).simplifyMarkdown)
+        XCTAssertEqual(ReadableMarkdown.display(raw, assistant: true, enabled: settings.simplifyMarkdown), raw)
+        let code = "示例\n\n    # 注释\n    print(__name__)"
+        XCTAssertEqual(ReadableMarkdown.display(code, assistant: true, enabled: true), code)
+        let long = String(repeating: "**a ", count: 2000)
+        XCTAssertEqual(ReadableMarkdown.display(long, assistant: true, enabled: true), long)
+    }
+
+    private func command(_ extra: [String: JSONValue] = [:]) -> JSONValue {
+        .object(["id": .string("cmd"), "kind": .string("command"), "label": .string("build"),
+                 "status": .string("running"), "elapsedMs": .int(500), "command": .string("build"),
+                 "directory": .string("/project"), "outputAvailable": .bool(true), "output": .string("中文🥇"),
+                 "cursor": .string("c1"), "reset": .bool(false), "more": .bool(true),
+                 "truncated": .bool(false)].merging(extra) { $1 })
+    }
+
+    func testActivityCursorStatusAndReset() throws {
+        let first = try CommandActivity(command(), id: "cmd", previous: nil)
+        let status = command(["output": .string(""), "status": .string("failed"), "exitCode": .int(1)])
+        let paused = try CommandActivity(status, id: "cmd", previous: first, loadMore: false)
+        XCTAssertEqual(paused.cursor, "c1")
+        XCTAssertEqual(paused.chunks, ["中文🥇"])
+        XCTAssertTrue(paused.more)
+        XCTAssertFalse(paused.row.running)
+        XCTAssertTrue(paused.row.progress.contains("退出码 1"))
+        let last = command(["output": .string("error"), "cursor": .string("c2"), "more": .bool(false)])
+        let complete = try CommandActivity(last, id: "cmd", previous: paused)
+        XCTAssertEqual(complete.chunks.joined(), "中文🥇error")
+        XCTAssertEqual(complete.readingBlocks, ["中文🥇error"])
+        XCTAssertThrowsError(try CommandActivity(last, id: "cmd", previous: complete))
+        let reset = try CommandActivity(command(["reset": .bool(true)]), id: "cmd", previous: complete)
+        XCTAssertEqual(reset.chunks, ["中文🥇"])
+        XCTAssertThrowsError(try CommandActivity(command(), id: "other", previous: nil))
+        XCTAssertThrowsError(try CommandActivity(command(["output": .string(String(repeating: "x", count: 4097))]),
+                                                id: "cmd", previous: nil))
+        XCTAssertThrowsError(try SessionActivities(payload(["activities": .array([command(), command()]),
+                                                           "limited": .bool(false), "historyUnavailable": .bool(false)])))
+    }
+
+    func testReadingBlockBoundaryDoesNotAddAnEmptyLine() throws {
+        let part = String(repeating: "x", count: 4096)
+        let first = try CommandActivity(command(["output": .string(part)]), id: "cmd", previous: nil)
+        let second = try CommandActivity(command(["output": .string(part), "cursor": .string("c2")]), id: "cmd", previous: first)
+        let last = try CommandActivity(command(["output": .string("\n下一行"), "cursor": .string("c3"), "more": .bool(false)]),
+                                       id: "cmd", previous: second)
+        XCTAssertEqual(last.readingBlocks, [part + part, "下一行"])
+    }
+
+    func testActivityReadsRespectSessionCapabilityAndMode() async throws {
+        let id = "0123456789abcdef0123456789abcdef"
+        for mode in RemoteMode.allCases {
+            let gateway = InsightsGateway { request in
+                if request.type == "host.capabilities.get" {
+                    return RemoteEvent(eventType: "host.capabilities.result",
+                                       payload: .object(["capabilities": .array([.string("conversation.activities.v1")])]))
+                }
+                let row = self.command(["id": .string(id)])
+                if request.type == mode.command("session.activity.read") {
+                    return RemoteEvent(eventType: request.type + ".result",
+                                       payload: self.payload(["activity": self.command(["id": .string(id), "output": .string("")])]))
+                }
+                return RemoteEvent(eventType: request.type + ".result",
+                                   payload: self.payload(["activities": .array([row]),
+                                                         "limited": .bool(false), "historyUnavailable": .bool(false)]))
+            }
+            let repo = ConversationRepository(gateway: gateway, mode: mode)
+            let result = try await repo.activityResponse(session: "session-1")
+            XCTAssertEqual(try SessionActivities(result).rows.first?.id, id)
+            let first = try CommandActivity(command(["id": .string(id)]), id: id, previous: nil)
+            let response = try await repo.activityResponse(session: "session-1", id: id, cursor: first.cursor, statusOnly: true)
+            let detail = try CommandActivity(response["activity"], id: id, previous: first, loadMore: false)
+            XCTAssertEqual(detail.chunks, first.chunks)
+            XCTAssertEqual(gateway.commands.last?.payload["activityId"], .string(id))
+            XCTAssertEqual(gateway.commands.last?.payload["cursor"], .string(first.cursor))
+            XCTAssertEqual(gateway.commands.map(\.type), ["host.capabilities.get", mode.command("session.activities.list"),
+                                                          mode.command("session.activity.read")])
+            XCTAssertEqual(gateway.commands.last?.payload["statusOnly"], .bool(true))
+            do {
+                _ = try await repo.activityResponse(session: "other")
+                XCTFail("Accepted another session")
+            } catch TransportError.invalidResponse {}
+            let legacy = ConversationRepository(gateway: InsightsGateway { _ in throw TransportError.remote("unsupported_command") },
+                                                mode: mode)
+            do {
+                _ = try await legacy.activityResponse(session: "session-1")
+                XCTFail("A legacy host must report an update requirement")
+            } catch TransportError.remote("unsupported_command") {}
+        }
+    }
+
     func testStatisticsPreserveMissingValuesAndLargeExactCounts() throws {
         let zone = try XCTUnwrap(TimeZone(identifier: "Asia/Shanghai"))
         let data = try SessionInsights(payload(["totalTokens": .int(9_007_199_254_740_993), "cachedInputTokens": .int(0),

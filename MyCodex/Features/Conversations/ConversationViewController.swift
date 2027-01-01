@@ -62,6 +62,7 @@ final class ConversationViewController: UIViewController, UITextViewDelegate, Re
     /// Where VoiceOver was when the app left the foreground, and whether the end was being followed.
     private var leftByVoiceOver: (message: String, following: Bool)?
     private var renderedMessages: [String: ConversationMessage] = [:]
+    private var simplifyMarkdown = true
     private var deferredMessages = false
     private var composerLimit: NSLayoutConstraint!
     private var collectionMinimum: NSLayoutConstraint!
@@ -144,7 +145,8 @@ final class ConversationViewController: UIViewController, UITextViewDelegate, Re
             guard let cell = collection.dequeueReusableCell(withReuseIdentifier: "message", for: index) as? MessageCell else { return nil }
             // A row that is just being removed: UIKit raises an exception when it gets no cell.
             guard let self, let message = self.renderedMessages[id] else { return cell }
-            cell.configure(message, collapsible: MessagePreview.isCollapsible(message.content, role: message.role), expanded: self.state.expansion.isExpanded(id),
+            cell.configure(message, simplifyMarkdown: self.simplifyMarkdown,
+                           collapsible: MessagePreview.isCollapsible(message.content, role: message.role), expanded: self.state.expansion.isExpanded(id),
                            toggle: { [weak self] in self?.toggleExpansion(id) })
             let actions = self.messageAccessibilityActions(message)
             cell.accessibilityCustomActions = actions.isEmpty ? nil : actions
@@ -354,6 +356,7 @@ final class ConversationViewController: UIViewController, UITextViewDelegate, Re
     private func updatePanelBorder() { inputPanel.layer.borderColor = AppColors.outline.resolvedColor(with: traitCollection).cgColor }
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
+        if simplifyMarkdown != state.preferences.simplifyMarkdown { render() }
         // A reconnect while another page covered this one is adopted before it shows.
         if let environment = environment ?? shell?.environment { follow(environment) }
     }
@@ -515,9 +518,12 @@ final class ConversationViewController: UIViewController, UITextViewDelegate, Re
         if state.draftLoaded { state.expansion.noteLatestReply(state.latestAssistantMessageID, reading: messagesBeingRead) }
         let old = renderedExpansion, new = state.expansion, refolded = old != new
         renderedExpansion = new
+        let previousFormat = simplifyMarkdown
+        simplifyMarkdown = state.preferences.simplifyMarkdown
         // Connectivity changes which message actions are offered, so visible rows are refreshed too.
         snapshot.reconfigureItems(messages.filter {
             oldIDs.contains($0.id) && (renderedMessages[$0.id] != $0 || lastRenderedConnected != connected
+                || (previousFormat != simplifyMarkdown && $0.role == "assistant")
                 || (refolded && old.isExpanded($0.id) != new.isExpanded($0.id)))
         }.map(\.id))
         lastRenderedConnected = connected
@@ -823,6 +829,13 @@ final class ConversationViewController: UIViewController, UITextViewDelegate, Re
         let busy = threadOperationInProgress || state.settingsOperationInProgress
         func enabled(_ value: Bool) -> UIMenuElement.Attributes { value ? [] : .disabled }
         var children: [UIMenuElement] = [
+            UIAction(title: "活动列表", attributes: enabled(connected)) { [weak self] _ in
+                guard let self, self.connected else { return }
+                let page = ActivitiesViewController(session: self.state.conversation.id) { [state = self.state] in
+                    state.isCurrent() ? state.repository : nil
+                }
+                self.navigationController?.pushViewController(page, animated: true)
+            },
             UIAction(title: "模型与权限", attributes: enabled(connected)) { [weak self] _ in self?.showSettings?() },
             UIAction(title: "恢复默认", attributes: enabled(connected && !busy)) { [weak self] _ in self?.resetDefaults() },
             UIAction(title: state.planModeEnabled.map { $0 ? "关闭计划模式" : "开启计划模式" } ?? "计划模式",
@@ -1324,15 +1337,17 @@ private final class MessageCell: UICollectionViewListCell {
         isAccessibilityElement = true
     }
     required init?(coder: NSCoder) { fatalError("Use init(frame:)") }
-    func configure(_ message: ConversationMessage, collapsible: Bool, expanded: Bool, toggle: @escaping @MainActor () -> Void) {
+    func configure(_ message: ConversationMessage, simplifyMarkdown: Bool, collapsible: Bool, expanded: Bool, toggle: @escaping @MainActor () -> Void) {
         self.toggle = toggle; self.messageID = message.id; self.collapsible = collapsible
         author.text = message.author
         let collapsed = collapsible && !expanded
         body.numberOfLines = collapsed ? MessagePreview.collapseRule(role: message.role).lines : 0
         body.lineBreakMode = collapsed ? .byTruncatingTail : .byWordWrapping
-        body.text = MessagePreview.text(message.content)
+        let original = MessagePreview.text(message.content)
+        let readable = ReadableMarkdown.display(original, assistant: message.role == "assistant", enabled: simplifyMarkdown)
+        body.text = readable
         // Also when this phone shows only the first 8 KB of a long message (read it in full from 消息操作).
-        let partial = message.truncated || MessagePreview.text(message.content).utf8.count < message.content.utf8.count
+        let partial = message.truncated || original.utf8.count < message.content.utf8.count
         let notes = [partial ? MessagePreview.truncatedNotice : nil,
                      collapsible ? MessagePreview.expansionTitle(expanded: expanded) : nil].compactMap { $0 }
         footer.text = notes.joined(separator: "，")
@@ -1354,7 +1369,7 @@ private final class MessageCell: UICollectionViewListCell {
         // The footer names what a tap does, so it takes the button colour.
         footer.textColor = collapsible ? AppColors.accent : body.textColor
         // Android `accessibilityText`: "<角色>：<正文>", marked when only the beginning is listed.
-        accessibilityLabel = message.author + "：" + MessagePreview.text(message.content)
+        accessibilityLabel = message.author + "：" + readable
             + (partial ? "。" + MessagePreview.truncatedNotice : "")
         accessibilityHint = collapsible ? MessagePreview.expansionTitle(expanded: expanded) : nil
         accessibilityTraits = collapsible ? .button : .staticText
