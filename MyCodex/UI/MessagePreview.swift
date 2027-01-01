@@ -29,6 +29,15 @@ enum MessagePreview {
         }
         return false
     }
+    /// Folding goes by the text on screen: a reply that is long only because of its links has nothing more to show.
+    static func isCollapsible(_ message: ConversationMessage, simplifyMarkdown: Bool) -> Bool {
+        guard isCollapsible(message.content, role: message.role) else { return false }
+        return isCollapsible(readable(message, simplifyMarkdown: simplifyMarkdown), role: message.role)
+    }
+    /// What a list row shows of a message.
+    static func readable(_ message: ConversationMessage, simplifyMarkdown: Bool) -> String {
+        ReadableMarkdown.display(text(message.content), assistant: message.role == "assistant", enabled: simplifyMarkdown)
+    }
     /// Android `TruncatedMessageNoticeText` / `TruncatedMessageCopyNoticeText`.
     static let truncatedNotice = "仅显示开头"
     static let truncatedCopyNotice = "（以上仅为开头部分，不是完整内容。）"

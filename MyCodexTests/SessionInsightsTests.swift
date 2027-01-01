@@ -37,8 +37,11 @@ final class SessionInsightsTests: XCTestCase {
         XCTAssertEqual(display("- **`**kwargs`** 和 **见 `src/**/*.ts`**：***重要***，**[文档](https://example.org)**，``a`b``"),
                        "**kwargs 和 见 src/**/*.ts：重要，文档，a`b")
         XCTAssertEqual(display("**注意：**用 iOS**必须**，**Bold**text，**使用 `2**10` 计算**"), "注意：用 iOS必须，Boldtext，使用 2**10 计算")
+        XCTAssertEqual(display("**2026 年** 改了**3**个文件，**1. 标题**"), "2026 年 改了3个文件，1. 标题")
+        XCTAssertEqual(display("| 名称 |\n|---|\n| a\\|b | `c\\|d` |"), "名称\na|b ， c|d")
         for text in ["2**10 = 1024，2**20 = 1048576", "f(**kwargs) 改成 g(**kwargs)", "src/**/*.ts、**/*.js 和 lib/**/*.js", "*.swift、*.m，/tmp/*/a 和 /var/*/b",
-                     "__dirname、__filename，__init__.py 在 __pycache__/", "价格 ~~100~~ 80 元", "2*3*4，a * b，snake_case_name"] {
+                     "__dirname、__filename，__init__.py 在 __pycache__/", "价格 ~~100~~ 80 元", "2*3*4，a * b，snake_case_name",
+                     "(x1-x2)**2 + (y1-y2)**2", "(a+b)**2 = a**2 + 2ab", "f(**opts) 和 {**a, 'x': 1}", "长*宽*高，变量_名_称"] {
             XCTAssertEqual(display(text), text)
         }
     }

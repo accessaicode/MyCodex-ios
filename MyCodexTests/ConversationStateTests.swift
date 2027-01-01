@@ -279,6 +279,8 @@ final class ConversationStateTests: XCTestCase {
         await gateway.emit(failure)
         for _ in 0..<100 where state.turnNotice == nil { try await Task.sleep(for: .milliseconds(5)) }
         XCTAssertEqual(state.turnNotice?.id, "n1")
+        // A host that retries calls the turn running.
+        await gateway.setLatestAssistant("a1", generating: true)
         await gateway.emit(RemoteEvent(eventType: "coding.session.updated", payload: .object([
             "sessionId": .string("history"), "turnId": .string("turn-a2"), "turnStarted": .bool(true)
         ])))
@@ -412,6 +414,72 @@ final class ConversationStateTests: XCTestCase {
         await waitUntil { state.turnNotice?.kind == "retrying" }
         await gateway.emit(event("session.updated", "two"))
         await waitUntil { state.turnNotice == nil }
+    }
+
+    func testNoticesEndWithWhatTheHistorySaysAfterMissedEvents() async throws {
+        let gateway = HistoryGateway()
+        let state = try makeHistoryState(gateway)
+        await state.start()
+        defer { state.stopObserving() }
+        func event(_ type: String, _ turn: String, _ kind: String? = nil) -> RemoteEvent {
+            var payload: [String: JSONValue] = ["sessionId": .string("history"), "turnId": .string(turn)]
+            if let kind { payload["noticeKind"] = .string(kind) }
+            return RemoteEvent(eventType: "coding." + type, payload: .object(payload))
+        }
+        // The turn ended without an answer.
+        await gateway.emit(event("session.updated", "one", "retrying"))
+        await waitUntil { state.turnNotice?.kind == "retrying" }
+        await state.refresh()
+        XCTAssertNil(state.turnNotice)
+        // An old host can still call the failed turn running for a moment.
+        await gateway.emit(event("message.failed", "turn-a2"))
+        await waitUntil { state.turnNotice?.kind == "legacy" }
+        await gateway.setLatestAssistant("a2", generating: true)
+        await state.refresh()
+        XCTAssertEqual(state.turnNotice?.kind, "legacy")
+        await gateway.setLatestAssistant("a3", generating: true)
+        await state.refresh()
+        XCTAssertNil(state.turnNotice)
+    }
+    func testQueuedStatusLastsUntilTheLastQueuedMessageIsTakenUp() async throws {
+        let gateway = HistoryGateway()
+        await gateway.setDispatchMode("queue")
+        await gateway.setLatestAssistant("a1", generating: true)
+        let state = try makeHistoryState(gateway)
+        await state.start()
+        defer { state.stopObserving() }
+        func end(_ turn: String) -> RemoteEvent {
+            RemoteEvent(eventType: "coding.message.completed", payload: .object(["sessionId": .string("history"), "turnId": .string(turn)]))
+        }
+        func send(_ text: String) async { state.edit(text: text); await state.send() }
+        await send("一"); await send("二")
+        XCTAssertEqual(state.status, "消息已排队")
+        await gateway.emit(end("one"))
+        await waitUntil { !state.generating }
+        XCTAssertEqual(state.status, "消息已排队", "The second message still waits for the first")
+        await gateway.emit(end("two"))
+        await waitUntil { state.status.isEmpty }
+
+        // Both turns ended while the phone was away.
+        await state.refresh()
+        await send("三")
+        XCTAssertEqual(state.status, "消息已排队")
+        await gateway.setLatestAssistant("a2", generating: false)
+        await state.refresh()
+        XCTAssertEqual(state.status, "")
+
+        // The running turn ended before the host's answer arrived.
+        await gateway.setLatestAssistant("a2", generating: true)
+        await state.refresh()
+        await gateway.setFailTurnDuringSend(true)
+        await send("四")
+        XCTAssertEqual(state.status, "")
+        await gateway.setFailTurnDuringSend(false)
+
+        await send("五")
+        XCTAssertEqual(state.status, "消息已排队")
+        await gateway.emit(RemoteEvent(eventType: "coding.session.history.changed", payload: .object(["sessionId": .string("history")])))
+        await waitUntil { state.status.isEmpty }
     }
 
     func testTurnEndArrivingBeforeAcceptanceDoesNotLeaveChatRunning() async throws {

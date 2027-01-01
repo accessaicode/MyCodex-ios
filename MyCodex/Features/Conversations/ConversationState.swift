@@ -40,6 +40,14 @@ final class ConversationState {
         let kind: String
         let text: String
 
+        /// The history shows this notice, or what came after it: a retry is over once nothing runs, and a
+        /// notice without a kind once another turn runs (Android `coveredBy`).
+        func isOver(running: Bool?, messages: [ConversationMessage]) -> Bool {
+            if kind == "retrying", running == false { return true }
+            if kind == "legacy", running == true, let turnID,
+               let latest = messages.last(where: { $0.turnID != nil })?.turnID, latest != turnID { return true }
+            return messages.contains(where: covered)
+        }
         func covered(by message: ConversationMessage) -> Bool {
             message.id == id || (kind == "retrying" && turnID != nil && message.turnID == turnID && message.endsTurn)
         }
@@ -84,6 +92,8 @@ final class ConversationState {
     private var startBaseline: String?
     private var startPosition: HistoryPosition?
     private var queuedStart = false
+    /// How many turns still have to end before the host takes up the last message it queued.
+    private var queuedSends = 0
     /// The last history request before the host confirmed a turn it had already started. A later
     /// read that is idle means that turn is over, also when it left nothing in the history.
     private var startedAfterRequest: UInt64?
@@ -229,6 +239,7 @@ final class ConversationState {
             pendingMessages.removeAll(); claimedMessageIDs.removeAll(); confirmedOperations.removeAll()
             fallbackTasks.values.forEach { $0.cancel() }; fallbackTasks.removeAll()
             turnNotice = nil
+            clearQueuedSends()
             endedTurns.removeAll()
             knownTail = nil; conversationEvents &+= 1
             onChange?()
@@ -277,10 +288,15 @@ final class ConversationState {
                 if let turn { pendingMessages[index].finishedTurnKeys.insert(turn) } else { pendingMessages[index].anonymousFinishedTurns += 1 }
             }
             generating = false; awaitingStart = false; turnEnds &+= 1
+            if queuedSends > 1 { queuedSends -= 1 } else { clearQueuedSends() }
             updateTracking()
             onChange?()
         }
         scheduleRefresh()
+    }
+    private func clearQueuedSends() {
+        // The queue is the only thing `status` reports.
+        queuedSends = 0; status = ""
     }
     private func recordEnd(_ turnID: String) {
         guard !endedTurns.contains(turnID) else { return }
@@ -400,16 +416,18 @@ final class ConversationState {
                 try window.merge(page, direction: direction, protecting: protectedMessageIDs)
                 if reachesTail { confirmed = reconcilePendingMessages(page, request: request) }
             }
-            if let notice = turnNotice {
-                let answered = notice.kind == "retrying" && events == conversationEvents && reachesTail &&
-                    page.generating == false && notice.turnID != nil &&
-                    page.messages.contains { $0.role == "assistant" && $0.turnID == notice.turnID }
-                if answered || window.messages.contains(where: notice.covered) { turnNotice = nil }
-            }
             loaded = true
             readFailure = nil
             if kind != .refresh { needsRetryLatest = false }
-            if events == conversationEvents { applyGenerating(page, request: request) }
+            var running: Bool?
+            if events == conversationEvents {
+                applyGenerating(page, request: request)
+                // The idle history of the turn before says nothing about one that still has to start.
+                if reachesTail, !awaitingStart { running = page.generating }
+            }
+            // Nothing runs, so nothing waits: the events that said so were missed or are still on their way.
+            if running == false { clearQueuedSends() }
+            if let notice = turnNotice, notice.isOver(running: running, messages: window.messages) { turnNotice = nil }
         } catch {
             guard generation == loadGeneration, isCurrent() else { abandonLoad(generation); return }
             if direction != .replace, let code = RemoteErrorText.code(error), ["history_changed", "invalid_cursor"].contains(code) {
@@ -506,13 +524,13 @@ final class ConversationState {
                 recordEnd(turn)
             }
             let baseline = latestAssistantMessageID
-            let endsBeforeSend = turnEnds
+            let endsBeforeSend = turnEnds, queuedBefore = queuedSends
             let receipt = try await repository.send(session: conversation.id, text: submitted.text, items: submitted.inputItems,
                                                     requestID: submitted.requestId, operationID: submitted.operationId)
             // The host accepted the message. Local bookkeeping below can no longer make it uncertain.
             active = nil
             await accepted(submitted, receipt: receipt, submittedRevision: submittedRevision,
-                           baseline: baseline, endsBeforeSend: endsBeforeSend)
+                           baseline: baseline, endsBeforeSend: endsBeforeSend, queuedBefore: queuedBefore)
         } catch {
             if let active {
                 let code = RemoteErrorText.code(error)
@@ -546,7 +564,7 @@ final class ConversationState {
     /// Android `onAccepted`: start following the task, clear what was sent and play the cue. A
     /// failure to record this on the phone is reported, but the send stays accepted.
     private func accepted(_ submitted: DraftSubmission, receipt: ConversationRepository.SendReceipt, submittedRevision: UInt64,
-                          baseline: String?, endsBeforeSend: UInt64) async {
+                          baseline: String?, endsBeforeSend: UInt64, queuedBefore: Int) async {
         confirmedOperations.remove(submitted.operationId)
         let acceptedAfterRequest = historyRequests
         updatePending(submitted.operationId) { pending in
@@ -581,7 +599,8 @@ final class ConversationState {
         }
         guard isCurrent() else { return }
         preferences.notify(.messageSent)
-        status = receipt.dispatchMode == "queue" ? "消息已排队" : ""
+        if receipt.dispatchMode == "queue" { queuedSends = max(0, queuedBefore + 1 - Int(turnEnds &- endsBeforeSend)) }
+        status = receipt.dispatchMode == "queue" && queuedSends > 0 ? "消息已排队" : ""
         // Android sets generating immediately and starts following the task. A turn-end event
         // that already arrived during the awaits above must not be overwritten.
         followsTail = true; readingAnchor = nil

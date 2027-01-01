@@ -137,7 +137,7 @@ final class ActivitiesViewController: UITableViewController, ReconnectingPage {
                 }
                 wait = ["activity_busy", "request_timeout", "unavailable"].contains(code) ? 5 : 0
                 if wait == 0 { self.loadMore = false }
-                if code == "invalid_response" { self.startsOver = true }
+                if ["invalid_response", "invalid_cursor"].contains(code) { self.startsOver = true }
             }
             guard !Task.isCancelled else { return }
             self?.reading = false

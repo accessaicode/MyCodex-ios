@@ -27,6 +27,14 @@ final class MessagePreviewTests: XCTestCase {
         XCTAssertTrue(source.utf8.starts(with: preview.utf8))
         XCTAssertGreaterThan(source.utf8.count, MessagePreview.maximumBytes)
     }
+    func testFoldingGoesByTheSimplifiedText() throws {
+        let links = String(repeating: "[文档](https://example.org/" + String(repeating: "a", count: 90) + ")\n", count: 8)
+        for (role, folds) in [("assistant", false), ("user", true)] {
+            let message = try ConversationMessage(.object(["id": .string("m"), "role": .string(role), "content": .string(links)]))
+            XCTAssertEqual(MessagePreview.isCollapsible(message, simplifyMarkdown: true), folds, role)
+            XCTAssertTrue(MessagePreview.isCollapsible(message, simplifyMarkdown: false), role)
+        }
+    }
     /// Android `CodingMessage.isCollapsible`: what the user and the assistant wrote folds over 600
     /// UTF-16 units or from 16 line breaks, anything else over 120 units or from six.
     func testLongMessagesCollapseLikeAndroid() {

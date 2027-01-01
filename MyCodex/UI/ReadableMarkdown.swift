@@ -5,15 +5,15 @@ enum ReadableMarkdown {
     private static let prefix = try! NSRegularExpression(pattern: #"^([ \t]*)(?:(?:>[ \t]*+)++)?(?:#{1,6}[ \t]+|[-*+][ \t]+)?"#)
     // ```command``` on one line is inline code, not the start of a block.
     private static let fence = try! NSRegularExpression(pattern: #"^[ \t]*(`{3,}(?!.*`)|~{3,})"#)
-    private static let rule = try! NSRegularExpression(pattern: #"^[ \t]*+(?:-{3,}|_{3,}|\*{3,}|[|]?[ \t]*+(?::?-{3,}:?|:-+:?|-+:)[ \t]*+(?:\|[ \t]*+(?::?-{3,}:?|:-+:?|-+:)[ \t]*+)++\|?)[ \t]*$"#)
+    private static let rule = try! NSRegularExpression(pattern: #"^[ \t]*+(?:-{3,}|_{3,}|\*{3,}|[|][ \t]*+(?::?-{3,}:?|:-+:?|-+:)[ \t]*+[|]|[|]?[ \t]*+(?::?-{3,}:?|:-+:?|-+:)[ \t]*+(?:\|[ \t]*+(?::?-{3,}:?|:-+:?|-+:)[ \t]*+)++\|?)[ \t]*$"#)
     // Marks that may be part of the text stay: 2**10, src/**/*.ts, **kwargs, *.swift, __init__.py. So does
     // ~~deleted~~, which would be read as still valid without them.
     private static let inline = try! NSRegularExpression(pattern: [
         #"(?<!`)(`++)(.+?)(?<!`)\1(?!`)"#,
         #"!?\[([^\]]{1,512})\]\([^()\r\n]*+(?:\([^()\r\n]*+\)[^()\r\n]*+)*+\)"#,
-        #"(?<![/\\*])(?!(?<=[0-9A-Za-z])\*++[0-9A-Za-z(])(\*{2,3})(?![\s/\\*，。；：、！？）,;:!?)])((?:`[^`]*+`|[^`]){1,512}?)(?<![\s/\\(（,、])\4"#,
-        #"(?<![\w*_/\\])([*_])(?![\s./\\])([^*_]+?)(?<![\s/\\(（,、])\6(?![\w*_])"#,
-        #"(\|)"#
+        #"(?<![/\\*])(?!(?<=[0-9A-Za-z)\]])\*++[0-9A-Za-z(])(\*{2,3})(?![\s/\\*，。；：、！？）,;:!?)])((?:`[^`]*+`|[^`]){1,512}?)(?<![\s/\\(（\[\{,、])\4"#,
+        #"(?<![\p{L}\p{N}*_/\\])([*_])(?![\s./\\])([^*_]+?)(?<![\s/\\(（,、])\6(?![\p{L}\p{N}*_])"#,
+        #"(\\?\|)"#
     ].joined(separator: "|"))
 
     /// Without the marks inside a line; what stands in backticks is kept as it is.
@@ -24,9 +24,10 @@ enum ReadableMarkdown {
                 let range = match.range(at: group)
                 return range.location == NSNotFound ? nil : (line as NSString).substring(with: range)
             }
-            if let code = part(2) { text.replaceCharacters(in: match.range, with: code) }
+            if let code = part(2) { text.replaceCharacters(in: match.range, with: table ? code.replacingOccurrences(of: "\\|", with: "|") : code) }
             else if let marked = part(3) ?? part(5) ?? part(7) { text.replaceCharacters(in: match.range, with: unmarked(marked)) }
-            else if table { text.replaceCharacters(in: match.range, with: "，") }
+            // "\|" is a pipe inside a cell.
+            else if table { text.replaceCharacters(in: match.range, with: match.range.length == 1 ? "，" : "|") }
         }
         return text as String
     }

@@ -146,7 +146,7 @@ final class ConversationViewController: UIViewController, UITextViewDelegate, Re
             // A row that is just being removed: UIKit raises an exception when it gets no cell.
             guard let self, let message = self.renderedMessages[id] else { return cell }
             cell.configure(message, simplifyMarkdown: self.simplifyMarkdown,
-                           collapsible: MessagePreview.isCollapsible(message.content, role: message.role), expanded: self.state.expansion.isExpanded(id),
+                           collapsible: MessagePreview.isCollapsible(message, simplifyMarkdown: self.simplifyMarkdown), expanded: self.state.expansion.isExpanded(id),
                            toggle: { [weak self] in self?.toggleExpansion(id) })
             let actions = self.messageAccessibilityActions(message)
             cell.accessibilityCustomActions = actions.isEmpty ? nil : actions
@@ -1085,7 +1085,7 @@ final class ConversationViewController: UIViewController, UITextViewDelegate, Re
     }
     private func messageAccessibilityActions(_ message: ConversationMessage) -> [UIAccessibilityCustomAction] {
         var actions: [UIAccessibilityCustomAction] = []
-        if MessagePreview.isCollapsible(message.content, role: message.role) {
+        if MessagePreview.isCollapsible(message, simplifyMarkdown: simplifyMarkdown) {
             let id = message.id
             actions.append(UIAccessibilityCustomAction(name: MessagePreview.expansionTitle(expanded: state.expansion.isExpanded(id))) { [weak self] _ in
                 self?.toggleExpansion(id); return true
@@ -1179,7 +1179,7 @@ extension ConversationViewController: UICollectionViewDelegate {
         collectionView.deselectItem(at: indexPath, animated: false)
         guard let id = dataSource.itemIdentifier(for: indexPath),
               let message = state.displayedMessages.first(where: { $0.id == id }),
-              MessagePreview.isCollapsible(message.content, role: message.role) else { return }
+              MessagePreview.isCollapsible(message, simplifyMarkdown: simplifyMarkdown) else { return }
         toggleExpansion(id)
     }
     /// Android "消息操作" dialog.
@@ -1344,7 +1344,7 @@ private final class MessageCell: UICollectionViewListCell {
         body.numberOfLines = collapsed ? MessagePreview.collapseRule(role: message.role).lines : 0
         body.lineBreakMode = collapsed ? .byTruncatingTail : .byWordWrapping
         let original = MessagePreview.text(message.content)
-        let readable = ReadableMarkdown.display(original, assistant: message.role == "assistant", enabled: simplifyMarkdown)
+        let readable = MessagePreview.readable(message, simplifyMarkdown: simplifyMarkdown)
         body.text = readable
         // Also when this phone shows only the first 8 KB of a long message (read it in full from 消息操作).
         let partial = message.truncated || original.utf8.count < message.content.utf8.count
