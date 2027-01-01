@@ -24,6 +24,8 @@ final class ActivitiesViewController: UITableViewController, ReconnectingPage {
     private var visible = false
     private var reading = false
     private var loadMore = false
+    /// The computer no longer knows the cursor: the next read starts at the beginning again.
+    private var startsOver = false
     private var current: ConversationRepository?
 
     init(session: String, id: String? = nil, repository: @escaping @MainActor () -> ConversationRepository?) {
@@ -98,7 +100,7 @@ final class ActivitiesViewController: UITableViewController, ReconnectingPage {
         request?.cancel()
         reading = true
         navigationItem.rightBarButtonItem?.isEnabled = false
-        let previous = detail
+        let previous = startsOver ? nil : detail
         let more = loadMore
         request = Task { [weak self, session, id] in
             var wait = 2
@@ -124,6 +126,7 @@ final class ActivitiesViewController: UITableViewController, ReconnectingPage {
                 }
                 if more || self.detail?.more != true { self.loadMore = false }
                 self.failure = nil
+                self.startsOver = false
             } catch {
                 guard !Task.isCancelled, let self else { return }
                 let code = SessionInsightsRepository.code(error)
@@ -134,6 +137,7 @@ final class ActivitiesViewController: UITableViewController, ReconnectingPage {
                 }
                 wait = ["activity_busy", "request_timeout", "unavailable"].contains(code) ? 5 : 0
                 if wait == 0 { self.loadMore = false }
+                if code == "invalid_response" { self.startsOver = true }
             }
             guard !Task.isCancelled else { return }
             self?.reading = false

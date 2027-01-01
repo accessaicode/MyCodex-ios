@@ -28,6 +28,21 @@ final class SessionInsightsTests: XCTestCase {
         XCTAssertEqual(ReadableMarkdown.display(long, assistant: true, enabled: true), long)
     }
 
+    /// Nothing the assistant wrote may get lost: many readers only hear this text.
+    func testReadableReplyKeepsEveryWord() {
+        func display(_ text: String) -> String { ReadableMarkdown.display(text, assistant: true, enabled: true) }
+        XCTAssertEqual(display("运行：\n```npm install```\n再**重启**"), "运行：\nnpm install\n再重启")
+        XCTAssertEqual(display("```js\nlet a = `x`\n```\n**好**"), "let a = `x`\n好")
+        XCTAssertEqual(display("| # | 耗时 |\n|:-:|-:|\n| > 100 ms | 慢 |\n| - | 无 |"), "# ， 耗时\n> 100 ms ， 慢\n- ， 无")
+        XCTAssertEqual(display("- **`**kwargs`** 和 **见 `src/**/*.ts`**：***重要***，**[文档](https://example.org)**，``a`b``"),
+                       "**kwargs 和 见 src/**/*.ts：重要，文档，a`b")
+        XCTAssertEqual(display("**注意：**用 iOS**必须**，**Bold**text，**使用 `2**10` 计算**"), "注意：用 iOS必须，Boldtext，使用 2**10 计算")
+        for text in ["2**10 = 1024，2**20 = 1048576", "f(**kwargs) 改成 g(**kwargs)", "src/**/*.ts、**/*.js 和 lib/**/*.js", "*.swift、*.m，/tmp/*/a 和 /var/*/b",
+                     "__dirname、__filename，__init__.py 在 __pycache__/", "价格 ~~100~~ 80 元", "2*3*4，a * b，snake_case_name"] {
+            XCTAssertEqual(display(text), text)
+        }
+    }
+
     private func command(_ extra: [String: JSONValue] = [:]) -> JSONValue {
         .object(["id": .string("cmd"), "kind": .string("command"), "label": .string("build"),
                  "status": .string("running"), "elapsedMs": .int(500), "command": .string("build"),
@@ -66,6 +81,84 @@ final class SessionInsightsTests: XCTestCase {
         let last = try CommandActivity(command(["output": .string("\n下一行"), "cursor": .string("c3"), "more": .bool(false)]),
                                        id: "cmd", previous: second)
         XCTAssertEqual(last.readingBlocks, [part + part, "下一行"])
+    }
+
+    func testReadingBlocksSplitWindowsLines() throws {
+        let first = try CommandActivity(command(["output": .string("\r\n")]), id: "cmd", previous: nil)
+        XCTAssertEqual(first.readingBlocks, [])
+        let second = try CommandActivity(command(["output": .string("一\r\n二\r\n三\r"), "cursor": .string("c2")]), id: "cmd", previous: first)
+        let last = try CommandActivity(command(["output": .string("\n四"), "cursor": .string("c3"), "more": .bool(false)]), id: "cmd", previous: second)
+        XCTAssertEqual(last.readingBlocks, ["一\r\n二", "三", "四"])
+        XCTAssertEqual(last.chunks.joined(), "\r\n一\r\n二\r\n三\r\n四")
+    }
+
+    /// The pages themselves: the list, a command, 加载更多输出, and a lost connection that comes back.
+    @MainActor
+    func testActivityPagesReadMoreAndFollowTheConnection() async throws {
+        let long = command(["output": .string("第一段\r\n")])
+        var restarted = false
+        let gateway = InsightsGateway { request in
+            switch request.type {
+            case "host.capabilities.get":
+                return RemoteEvent(eventType: "host.capabilities.result",
+                                   payload: .object(["capabilities": .array([.string("conversation.activities.v1")])]))
+            case "coding.session.activities.list":
+                return RemoteEvent(eventType: request.type + ".result", payload: self.payload([
+                    "activities": .array([self.command(), self.command(["id": .string("f"), "kind": .string("file")])]),
+                    "limited": .bool(false), "historyUnavailable": .bool(false)]))
+            default:
+                let activity: JSONValue = restarted && request.payload["cursor"].stringValue != nil
+                    ? self.command(["output": .string(""), "cursor": .string("c0"), "reset": .bool(true)])
+                    : request.payload["statusOnly"].boolValue == true ? self.command(["output": .string("")])
+                    : request.payload["cursor"].stringValue == nil ? long
+                    : self.command(["output": .string("第二段"), "cursor": .string("c2"), "more": .bool(false), "status": .string("completed")])
+                return RemoteEvent(eventType: request.type + ".result", payload: self.payload(["activity": activity]))
+            }
+        }
+        var repository: ConversationRepository? = ConversationRepository(gateway: gateway, mode: .coding)
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let list = ActivitiesViewController(session: "session-1") { repository }
+        let navigation = UINavigationController(rootViewController: list)
+        window.rootViewController = navigation; window.isHidden = false
+        defer { window.isHidden = true }
+        func rows(_ page: UITableViewController) -> [String] {
+            (0..<(page.tableView.numberOfSections == 0 ? 0 : page.tableView.numberOfRows(inSection: 0))).compactMap {
+                page.tableView.dataSource?.tableView(page.tableView, cellForRowAt: IndexPath(row: $0, section: 0)).accessibilityLabel
+            }
+        }
+        func eventually(_ line: UInt = #line, _ done: () -> Bool) async throws {
+            for _ in 0..<800 where !done() { try await Task.sleep(for: .milliseconds(5)) }
+            XCTAssertTrue(done(), line: line)
+        }
+        try await eventually { rows(list) == ["命令，build，执行中，500 毫秒", "文件更改，build，执行中，500 毫秒"] }
+        list.tableView(list.tableView, didSelectRowAt: IndexPath(row: 1, section: 0))
+        XCTAssertTrue(navigation.topViewController === list, "Only a command has a page")
+        list.tableView(list.tableView, didSelectRowAt: IndexPath(row: 0, section: 0))
+        let page = try XCTUnwrap(navigation.topViewController as? ActivitiesViewController)
+        try await eventually { rows(page).suffix(2) == ["第一段", "加载更多输出"] }
+
+        repository = nil
+        NotificationCenter.default.post(name: .environmentChanged, object: nil)
+        try await eventually { rows(page).first == "目标尚未连接，重新连接后自动刷新。" }
+        XCTAssertEqual(page.navigationItem.rightBarButtonItem?.isEnabled, false)
+        XCTAssertTrue(rows(page).contains("第一段"), "What was read stays on the page")
+        repository = ConversationRepository(gateway: gateway, mode: .coding)
+        NotificationCenter.default.post(name: .environmentChanged, object: nil)
+        try await eventually { rows(page).first == "执行中，500 毫秒" && page.navigationItem.rightBarButtonItem?.isEnabled == true }
+
+        // The computer was restarted and refuses the old cursor: 刷新 reads the command from its beginning.
+        restarted = true
+        try await eventually { rows(page).first == "读取或操作失败，请检查电脑连接后重试。" && page.navigationItem.rightBarButtonItem?.isEnabled == true }
+        let refresh = try XCTUnwrap(page.navigationItem.rightBarButtonItem)
+        UIApplication.shared.sendAction(try XCTUnwrap(refresh.action), to: refresh.target, from: nil, for: nil)
+        try await eventually { rows(page).first == "执行中，500 毫秒" && rows(page).suffix(2) == ["第一段", "加载更多输出"] }
+        restarted = false
+
+        let more = try XCTUnwrap(rows(page).firstIndex(of: "加载更多输出"))
+        page.tableView(page.tableView, didSelectRowAt: IndexPath(row: more, section: 0))
+        try await eventually { rows(page).suffix(3) == ["复制结果", "第一段", "第二段"] }
+        XCTAssertEqual(page.navigationItem.rightBarButtonItem?.isEnabled, true)
     }
 
     func testActivityReadsRespectSessionCapabilityAndMode() async throws {

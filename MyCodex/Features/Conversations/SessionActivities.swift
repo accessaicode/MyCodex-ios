@@ -66,15 +66,18 @@ struct CommandActivity: Sendable {
     let chunks: [String]
 
     var readingBlocks: [String] {
+        // Windows line ends are one Character, which does not equal "\n".
+        func ends(_ character: Character?) -> Bool { character == "\n" || character == "\r\n" }
         var result: [String] = []
         var tail = ""
         for chunk in chunks {
             if tail.utf16.count >= 8192 {
                 result.append(tail)
-                tail = chunk.hasPrefix("\n") ? String(chunk.dropFirst()) : chunk
+                tail = ends(chunk.first) ? String(chunk.dropFirst()) : chunk
             } else { tail += chunk }
-            if let end = tail.lastIndex(of: "\n") {
-                result.append(String(tail[..<end]))
+            if let end = tail.lastIndex(where: ends) {
+                // A line end that arrives alone is no row of its own.
+                if end > tail.startIndex { result.append(String(tail[..<end])) }
                 tail = String(tail[tail.index(after: end)...])
             }
         }

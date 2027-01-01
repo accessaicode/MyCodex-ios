@@ -1042,6 +1042,32 @@ final class ConversationViewportTests: XCTestCase {
         }
     }
 
+    /// A reply that loses most of its lines with the marks stays the one on screen.
+    func testSimplifyingMarkdownKeepsTheReaderAtTheSameReply() async throws {
+        let fixture = try await makeFixture(onScreen: true)
+        defer { fixture.close() }
+        fixture.state.preferences.simplifyMarkdown = false
+        await fixture.gateway.setText("开头\n" + String(repeating: "---\n", count: 80) + "结尾", at: 10)
+        fixture.controller.beginAppearanceTransition(true, animated: false); fixture.controller.endAppearanceTransition()
+        await fixture.state.refresh()
+        let collection = try XCTUnwrap(find(fixture.controller.view, id: "conversation.messages") as? UICollectionView)
+        let index = IndexPath(item: 10, section: 0)
+        await eventually { collection.numberOfSections > 0 && collection.numberOfItems(inSection: 0) == 40 && !fixture.state.loading }
+        fixture.controller.scrollViewWillBeginDragging(collection)
+        for _ in 0..<2 { collection.scrollToItem(at: index, at: .top, animated: false); try await settle(fixture) }
+        if !fixture.state.expansion.isExpanded("m10") { fixture.controller.collectionView(collection, didSelectItemAt: index) }
+        try await settle(fixture)
+        func frame() -> CGRect { collection.layoutAttributesForItem(at: index)?.frame ?? .zero }
+        XCTAssertGreaterThan(frame().height, 1000)
+        for _ in 0..<2 { collection.contentOffset.y = frame().maxY - 60; try await settle(fixture) }
+        fixture.controller.scrollViewDidEndDecelerating(collection)
+        fixture.state.preferences.simplifyMarkdown = true
+        fixture.controller.beginAppearanceTransition(true, animated: false); fixture.controller.endAppearanceTransition()
+        try await settle(fixture)
+        XCTAssertLessThan(frame().height, 300)
+        XCTAssertTrue(frame().minY - 1 <= collection.contentOffset.y && collection.contentOffset.y < frame().maxY, "\(frame()), \(collection.contentOffset.y)")
+    }
+
     /// New replies push the oldest rows off the page while VoiceOver is on an earlier message:
     /// that moves the list, but the reader did not leave the end.
     func testFollowingResumesAfterThePageMovedOn() async throws {

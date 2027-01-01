@@ -23,7 +23,7 @@ final class ConversationPerformanceTests: XCTestCase {
             let anchor = try currentAnchor(fixture)
             let version = String(format: "%03d", iteration + 1)
             let page = Self.page(start: 1000, changedID: anchor.id, version: version)
-            let expected = Self.body(id: Int(anchor.id.dropFirst(2))!, version: version)
+            let expected = ReadableMarkdown.display(Self.body(id: Int(anchor.id.dropFirst(2))!, version: version), assistant: true, enabled: true)
             let timing = try await measure(fixture, probe: probe, page: page, direction: .replace,
                                            anchor: anchor, count: 100, firstID: "m-1000", expectedBody: expected)
             if iteration < warmupCount { warmups.append(timing) } else { samples.append(timing) }

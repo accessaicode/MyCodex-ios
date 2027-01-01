@@ -3,10 +3,33 @@ import Foundation
 /// Keep the original message for copy, export and byte-based pagination.
 enum ReadableMarkdown {
     private static let prefix = try! NSRegularExpression(pattern: #"^([ \t]*)(?:(?:>[ \t]*+)++)?(?:#{1,6}[ \t]+|[-*+][ \t]+)?"#)
-    private static let fence = try! NSRegularExpression(pattern: #"^[ \t]*(`{3,}|~{3,})"#)
-    private static let rule = try! NSRegularExpression(pattern: #"^[ \t]*+(?:-{3,}|_{3,}|\*{3,}|[|]?[ \t]*+:?-{3,}:?[ \t]*+(?:\|[ \t]*+:?-{3,}:?[ \t]*+)++\|?)[ \t]*$"#)
-    private static let inline = try! NSRegularExpression(pattern: #"`([^`]+)`|!?\[([^\]]{1,512})\]\([^()\r\n]*+(?:\([^()\r\n]*+\)[^()\r\n]*+)*+\)|(\*\*|~~|(?<!\w)__)(?=\S)(.{1,512}?)(?<!\s)\3|(?<![\w*_])([*_])(?=\S)([^*_]+?)(?<!\s)\5(?![\w*_])|(\|)"#)
+    // ```command``` on one line is inline code, not the start of a block.
+    private static let fence = try! NSRegularExpression(pattern: #"^[ \t]*(`{3,}(?!.*`)|~{3,})"#)
+    private static let rule = try! NSRegularExpression(pattern: #"^[ \t]*+(?:-{3,}|_{3,}|\*{3,}|[|]?[ \t]*+(?::?-{3,}:?|:-+:?|-+:)[ \t]*+(?:\|[ \t]*+(?::?-{3,}:?|:-+:?|-+:)[ \t]*+)++\|?)[ \t]*$"#)
+    // Marks that may be part of the text stay: 2**10, src/**/*.ts, **kwargs, *.swift, __init__.py. So does
+    // ~~deleted~~, which would be read as still valid without them.
+    private static let inline = try! NSRegularExpression(pattern: [
+        #"(?<!`)(`++)(.+?)(?<!`)\1(?!`)"#,
+        #"!?\[([^\]]{1,512})\]\([^()\r\n]*+(?:\([^()\r\n]*+\)[^()\r\n]*+)*+\)"#,
+        #"(?<![/\\*])(?!(?<=[0-9A-Za-z])\*++[0-9A-Za-z(])(\*{2,3})(?![\s/\\*，。；：、！？）,;:!?)])((?:`[^`]*+`|[^`]){1,512}?)(?<![\s/\\(（,、])\4"#,
+        #"(?<![\w*_/\\])([*_])(?![\s./\\])([^*_]+?)(?<![\s/\\(（,、])\6(?![\w*_])"#,
+        #"(\|)"#
+    ].joined(separator: "|"))
 
+    /// Without the marks inside a line; what stands in backticks is kept as it is.
+    private static func unmarked(_ line: String, table: Bool = false) -> String {
+        let text = NSMutableString(string: line)
+        for match in inline.matches(in: line, range: NSRange(location: 0, length: text.length)).reversed() {
+            func part(_ group: Int) -> String? {
+                let range = match.range(at: group)
+                return range.location == NSNotFound ? nil : (line as NSString).substring(with: range)
+            }
+            if let code = part(2) { text.replaceCharacters(in: match.range, with: code) }
+            else if let marked = part(3) ?? part(5) ?? part(7) { text.replaceCharacters(in: match.range, with: unmarked(marked)) }
+            else if table { text.replaceCharacters(in: match.range, with: "，") }
+        }
+        return text as String
+    }
     static func display(_ source: String, assistant: Bool, enabled: Bool) -> String {
         guard enabled, assistant, !source.isEmpty else { return source }
         func range(_ text: String) -> NSRange { NSRange(location: 0, length: text.utf16.count) }
@@ -41,14 +64,8 @@ enum ReadableMarkdown {
                 if body.hasSuffix("|") { body.removeLast() }
                 body = body.trimmingCharacters(in: .whitespaces)
             }
-            let plain = prefix.stringByReplacingMatches(in: body, range: range(body), withTemplate: "$1")
-            let text = NSMutableString(string: plain)
-            for match in inline.matches(in: plain, range: range(plain)).reversed() {
-                if let group = [1, 2, 4, 6].first(where: { match.range(at: $0).location != NSNotFound }) {
-                    text.replaceCharacters(in: match.range, with: (plain as NSString).substring(with: match.range(at: group)))
-                } else if table { text.replaceCharacters(in: match.range, with: "，") }
-            }
-            result.append(text as String)
+            // In a table, "#", ">" or "-" is what its first cell says.
+            result.append(unmarked(table ? body : prefix.stringByReplacingMatches(in: body, range: range(body), withTemplate: "$1"), table: table))
         }
         let readable = result.joined(separator: "\n")
         return readable.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? source : readable

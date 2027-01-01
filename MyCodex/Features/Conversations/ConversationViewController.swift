@@ -560,10 +560,10 @@ final class ConversationViewController: UIViewController, UITextViewDelegate, Re
                     self.position(index, at: .top)
                     self.collection.layoutIfNeeded()
                 }
-                // The last message may be shorter now; a scroll of the reader's own returns from
+                // This message or the last one may be shorter now; a scroll of the reader's own returns from
                 // beyond the end by itself.
                 let scrolling = self.collection.isTracking || self.collection.isDecelerating
-                self.settle(on: index) { scrolling ? $0.minY - anchor.1 : min(self.listEnd, $0.minY - anchor.1) }
+                self.settle(on: index) { scrolling ? $0.minY - anchor.1 : min(self.listEnd, $0.maxY - 1, $0.minY - anchor.1) }
             }
         }
     }
