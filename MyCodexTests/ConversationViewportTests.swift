@@ -53,6 +53,57 @@ final class ConversationViewportTests: XCTestCase {
         NotificationCenter.default.post(name: UIApplication.willEnterForegroundNotification, object: nil)
         await eventually { composer.text == "稍后继续" && collection.numberOfItems(inSection: 0) == 2 }
     }
+    func testBackgroundIgnoresQueuedFocusRefreshAndLateMessageActions() async throws {
+        let fixture = try await makeFixture(count: 1, tail: String(repeating: "很长的回复\n", count: 60), onScreen: true)
+        defer { fixture.close() }
+        let collection = try XCTUnwrap(find(fixture.controller.view, id: "conversation.messages") as? UICollectionView)
+        await eventually { collection.numberOfSections > 0 && collection.numberOfItems(inSection: 0) == 1 && !fixture.state.loading }
+        try await settle(fixture)
+        let index = IndexPath(item: 0, section: 0)
+        let cell = try XCTUnwrap(collection.cellForItem(at: index))
+        let before = await fixture.gateway.messageRequests
+        XCTAssertTrue(fixture.state.expansion.isExpanded("m0"))
+        focus(cell)
+        XCTAssertEqual(fixture.state.protectedMessageIDs, ["m0"])
+        focus(nil) // Queue a refresh, then background the app before it runs.
+        focus(cell)
+        NotificationCenter.default.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
+        XCTAssertTrue(fixture.state.protectedMessageIDs.isEmpty)
+        focus(cell)
+        XCTAssertTrue(fixture.state.protectedMessageIDs.isEmpty)
+        focus(nil)
+        fixture.controller.collectionView(collection, didSelectItemAt: index)
+        try await settle(fixture)
+        let after = await fixture.gateway.messageRequests
+        XCTAssertEqual(after, before)
+        XCTAssertTrue(fixture.state.expansion.isExpanded("m0"))
+    }
+    func testForegroundKeepsReadingPlaceWhenVoiceOverHeldBackANewReply() async throws {
+        let fixture = try await makeFixture(onScreen: true)
+        defer { fixture.close() }
+        fixture.window.rootViewController = nil
+        fixture.window.rootViewController = UINavigationController(rootViewController: fixture.controller)
+        let collection = try XCTUnwrap(find(fixture.controller.view, id: "conversation.messages") as? UICollectionView)
+        await eventually { collection.numberOfSections > 0 && collection.numberOfItems(inSection: 0) == 40 && !fixture.state.loading }
+        try await settle(fixture)
+        let index = IndexPath(item: 38, section: 0)
+        focus(try XCTUnwrap(collection.cellForItem(at: index)))
+        await fixture.gateway.setCount(41)
+        await fixture.gateway.setTail(String(repeating: "新回复\n", count: 60))
+        await fixture.state.refresh()
+        await eventually { collection.numberOfItems(inSection: 0) == 41 }
+        try await settle(fixture)
+        XCTAssertEqual(fixture.state.protectedMessageIDs, ["m38"])
+        XCTAssertTrue(fixture.state.followsTail)
+        let requests = await fixture.gateway.messageRequests
+        NotificationCenter.default.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
+        XCTAssertFalse(fixture.state.followsTail)
+        XCTAssertNotNil(fixture.state.readingAnchor)
+        NotificationCenter.default.post(name: UIApplication.willEnterForegroundNotification, object: nil)
+        await eventually { (await fixture.gateway.messageRequests) > requests && !fixture.state.loading }
+        try await settle(fixture)
+        XCTAssertTrue(collection.indexPathsForVisibleItems.contains(index))
+    }
     func testComposerScrollingPreservesTailFollowingAndReadingAnchor() async throws {
         let fixture = try await makeFixture()
         defer { fixture.close() }
@@ -1101,6 +1152,23 @@ final class ConversationViewportTests: XCTestCase {
         try await settle(fixture)
         fixture.controller.scrollViewDidScrollToTop(collection)
         XCTAssertEqual(fixture.state.readingAnchor, "m0")
+    }
+
+    func testVoiceOverEscapeEndsEditingThenLetsNavigationGoBack() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.close() }
+        let chat = fixture.controller
+        let composer = try XCTUnwrap(find(chat.view, id: "conversation.input") as? UITextView)
+        XCTAssertFalse(chat.accessibilityPerformEscape(), "Without a keyboard, navigation handles the first gesture")
+        XCTAssertTrue(composer.becomeFirstResponder())
+        composer.text = "还没发完"
+        chat.textViewDidChange(composer)
+
+        XCTAssertTrue(chat.accessibilityPerformEscape())
+        XCTAssertFalse(composer.isFirstResponder)
+        XCTAssertEqual(composer.text, "还没发完")
+        XCTAssertEqual(fixture.state.text, "还没发完")
+        XCTAssertFalse(chat.accessibilityPerformEscape(), "The next gesture goes to the navigation controller")
     }
 
     /// Larger text moves ＋ and 发送 below the input without taking the input out of its row,

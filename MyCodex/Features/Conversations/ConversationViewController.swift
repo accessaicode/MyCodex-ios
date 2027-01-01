@@ -357,6 +357,12 @@ final class ConversationViewController: UIViewController, UITextViewDelegate, Re
         restoreMessageFocus()
     }
     override func viewWillDisappear(_ animated: Bool) { captureAnchor(); state.stopObserving(); super.viewWillDisappear(animated) }
+    override func accessibilityPerformEscape() -> Bool {
+        // Let the navigation controller handle Escape once editing has ended.
+        guard composer.isFirstResponder else { return false }
+        composer.resignFirstResponder()
+        return true
+    }
     override var keyCommands: [UIKeyCommand]? { [UIKeyCommand(title: "发送消息", action: #selector(send), input: "\r", modifierFlags: .command)] }
     func textView(_ textView: UITextView, shouldChangeTextIn range: NSRange, replacementText text: String) -> Bool {
         textView !== composer || !state.editorLocked
@@ -930,8 +936,13 @@ final class ConversationViewController: UIViewController, UITextViewDelegate, Re
     private func updateProtectedMessages() { state.protectedMessageIDs = Set([selectedMessage, accessibilityMessage].compactMap { $0 }) }
     @objc private func backgrounded() {
         suspended = true
+        // A new reply may have arrived while VoiceOver kept an earlier message in view.
+        if !focusAllowsFollowing, !isAtConversationEnd {
+            pinnedToEnd = false; state.followsTail = false
+        }
         captureAnchor()
         endResize()
+        accessibilityMessage = nil; updateProtectedMessages()
         state.stopObserving()
     }
     /// The local draft and saved messages come back at once; the subscription waits for the target.
@@ -946,6 +957,7 @@ final class ConversationViewController: UIViewController, UITextViewDelegate, Re
         }
     }
     @objc private func accessibilityFocusChanged(_ notification: Notification) {
+        guard canRender else { return }
         var element = notification.userInfo?[UIAccessibility.focusedElementUserInfoKey] as? UIView
         var found: String?
         while let view = element {
@@ -954,13 +966,19 @@ final class ConversationViewController: UIViewController, UITextViewDelegate, Re
         }
         let old = accessibilityMessage; accessibilityMessage = found; updateProtectedMessages()
         noteReadingPlace()
-        if old != nil && found == nil { Task { await state.refresh() } }
+        if old != nil && found == nil { refreshAfterFocusChange() }
     }
     /// VoiceOver that was turned off no longer holds the list at a message.
     @objc private func voiceOverChanged() {
-        guard !UIAccessibility.isVoiceOverRunning, accessibilityMessage != nil else { return }
+        guard canRender, !UIAccessibility.isVoiceOverRunning, accessibilityMessage != nil else { return }
         accessibilityMessage = nil; updateProtectedMessages()
-        Task { await state.refresh() }
+        refreshAfterFocusChange()
+    }
+    private func refreshAfterFocusChange() {
+        Task { [weak self] in
+            guard let self, self.canRender, self.viewIfLoaded?.window != nil else { return }
+            await self.state.refresh()
+        }
     }
     /// Android returns accessibility focus to the originating message after its menu, the fork
     /// dialog or the full message page closes.
@@ -989,8 +1007,8 @@ final class ConversationViewController: UIViewController, UITextViewDelegate, Re
     }
     /// Android `CodingMessageActionRow`: a long message shows its first lines until expanded in place.
     private func toggleExpansion(_ id: String, fromButton: Bool = false) {
+        guard canRender, let index = dataSource.indexPath(for: id) else { return }
         state.expansion.toggle(id, reading: messagesBeingRead)
-        guard let index = dataSource.indexPath(for: id) else { return }
         // Android keeps the message's top in place: expanding the last reply shows its start.
         let top = collection.layoutAttributesForItem(at: index).map { $0.frame.minY - collection.contentOffset.y }
         if top != nil { pinnedToEnd = false; state.followsTail = false }
